@@ -28,7 +28,7 @@ void TcpTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
     _on_edge_trigger = options.on_edge_triggered_events;
-    if (options.need_on_edge_trigger && _on_edge_trigger == NULL) {
+    if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
         _on_edge_trigger = InputMessenger::OnNewMessages;
     }
 }
@@ -54,7 +54,7 @@ ssize_t TcpTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata) {
 int TcpTransport::WaitEpollOut(butil::atomic<int>* _epollout_butex,
                                bool pollin, timespec duetime) {
     g_vars->nwaitepollout << 1;
-    const int rc = _socket->WaitEpollOut(_socket->fd(), pollin, &duetime);
+    int rc = _socket->WaitEpollOut(_socket->fd(), pollin, &duetime, false);
     if (rc < 0 && errno != ETIMEDOUT) {
         const int saved_errno = errno;
         PLOG(WARNING) << "Fail to wait epollout of " << _socket;
@@ -81,13 +81,15 @@ void TcpTransport::ProcessEvent(bthread_attr_t attr) {
     }
 }
 void TcpTransport::QueueMessage(InputMessageClosure& input_msg,
-                                int* num_bthread_created, bool) {
+                                bool last_msg, int* num_bthread_created) {
+    if (last_msg) {
+        return;
+    }
     InputMessageBase* to_run_msg = input_msg.release();
     if (!to_run_msg) {
         return;
     }
-    // Create bthread for last_msg. The bthread is not scheduled
-    // until bthread_flush() is called (in the worse case).
+    // MessageBatch flushes the workers queued with BTHREAD_NOSIGNAL.
     bthread_t th;
     bthread_attr_t tmp =
         (FLAGS_usercode_in_pthread ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL) |

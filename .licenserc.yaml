@@ -34,6 +34,7 @@ header:
     - 'example/*/*.json'
     - 'example/*/*.pem'
     - 'example/*/*.port'
+    - 'example/build_with_bazel_module/.bazelversion'
     - 'src/bthread/offset_inl.list'
     - 'test/*.crt'
     - 'test/*.key'
@@ -220,5 +221,8 @@ header:
 
     # bazel-central-registry
     - 'registry/**'
+
+    # Homebrew (BSD 2-Clause)
+    - 'homebrew-formula/protobuf@21.rb'
 
   comment: on-failure

@@ -16,7 +16,9 @@
 // under the License.
 
 
+#include <errno.h>
 #include <inttypes.h>
+#include <sys/socket.h>
 #include <gflags/gflags.h>
 #include "butil/fd_guard.h"                 // fd_guard 
 #include "butil/fd_utility.h"               // make_close_on_exec
@@ -38,8 +40,11 @@ Acceptor::Acceptor(bthread_keytable_pool_t* pool)
     , _listened_fd(-1)
     , _acception_id(0)
     , _empty_cond(&_map_mutex)
+    , _connection_count(0)
+    , _rejected_connection_count(0)
+    , _max_connections(0)
     , _force_ssl(false)
-    , _ssl_ctx(NULL) 
+    , _ssl_ctx(nullptr) 
     , _socket_mode(SOCKET_MODE_TCP)
     , _bthread_tag(BTHREAD_TAG_DEFAULT) {
 }
@@ -52,6 +57,13 @@ Acceptor::~Acceptor() {
 int Acceptor::StartAccept(int listened_fd, int idle_timeout_sec,
                           const std::shared_ptr<SocketSSLContext>& ssl_ctx,
                           bool force_ssl) {
+    return StartAccept(listened_fd, idle_timeout_sec, ssl_ctx, force_ssl, 0);
+}
+
+int Acceptor::StartAccept(int listened_fd, int idle_timeout_sec,
+                          const std::shared_ptr<SocketSSLContext>& ssl_ctx,
+                          bool force_ssl,
+                          size_t max_connections) {
     if (listened_fd < 0) {
         LOG(FATAL) << "Invalid listened_fd=" << listened_fd;
         return -1;
@@ -87,6 +99,7 @@ int Acceptor::StartAccept(int listened_fd, int idle_timeout_sec,
     _idle_timeout_sec = idle_timeout_sec;
     _force_ssl = force_ssl;
     _ssl_ctx = ssl_ctx;
+    SetMaxConnections(max_connections);
     
     // Creation of _acception_id is inside lock so that OnNewConnections
     // (which may run immediately) should see sane fields set below.
@@ -120,7 +133,7 @@ void* Acceptor::CloseIdleConnections(void* arg) {
             }
         }
     }
-    return NULL;
+    return nullptr;
 }
 
 void Acceptor::StopAccept(int /*closewait_ms*/) {
@@ -179,7 +192,9 @@ void Acceptor::Join() {
         return;
     }
     // `_listened_fd' will be set to -1 once it has been recycled
-    while (_listened_fd > 0 || !_socket_map.empty()) {
+    // `_listened_fd' is set to -1 once it has been recycled. fd 0 is a valid
+    // listened fd, so compare against the sentinel instead of 0.
+    while (_listened_fd >= 0 || !_socket_map.empty()) {
         _empty_cond.Wait();
     }
     const int saved_idle_timeout_sec = _idle_timeout_sec;
@@ -190,7 +205,7 @@ void Acceptor::Join() {
     // Join the bthread outside lock.
     if (saved_idle_timeout_sec > 0) {
         bthread_stop(saved_close_idle_tid);
-        bthread_join(saved_close_idle_tid, NULL);
+        bthread_join(saved_close_idle_tid, nullptr);
     }
     
     {
@@ -200,14 +215,42 @@ void Acceptor::Join() {
 }
 
 size_t Acceptor::ConnectionCount() const {
-    // Notice that _socket_map may be modified concurrently. This actually
-    // assumes that size() is safe to call concurrently.
-    return _socket_map.size();
+    return _connection_count.load(butil::memory_order_relaxed);
+}
+
+size_t Acceptor::RejectedConnectionCount() const {
+    return _rejected_connection_count.load(butil::memory_order_relaxed);
+}
+
+bool Acceptor::TryAcquireConnectionSlot() {
+    size_t count = _connection_count.load(butil::memory_order_relaxed);
+    do {
+        const size_t max_connections =
+            _max_connections.load(butil::memory_order_relaxed);
+        if (max_connections != 0 && count >= max_connections) {
+            return false;
+        }
+    } while (!_connection_count.compare_exchange_weak(
+        count, count + 1, butil::memory_order_relaxed));
+    return true;
+}
+
+void Acceptor::ReleaseConnectionSlot() {
+    const size_t previous =
+        _connection_count.fetch_sub(1, butil::memory_order_relaxed);
+    CHECK_GT(previous, 0u);
+}
+
+void Acceptor::SetMaxConnections(size_t max_connections) {
+    // The limit controls only future numeric admission decisions and does not
+    // publish socket state, so a relaxed store is sufficient.
+    _max_connections.store(
+        max_connections, butil::memory_order_relaxed);
 }
 
 void Acceptor::ListConnections(std::vector<SocketId>* conn_list,
                                size_t max_copied) {
-    if (conn_list == NULL) {
+    if (conn_list == nullptr) {
         LOG(FATAL) << "Param[conn_list] is NULL";
         return;
     }
@@ -270,12 +313,23 @@ void Acceptor::OnNewConnectionsUntilEAGAIN(Socket* acception) {
         }
 
         Acceptor* am = dynamic_cast<Acceptor*>(acception->user());
-        if (NULL == am) {
+        if (nullptr == am) {
             LOG(FATAL) << "Impossible! acception->user() MUST be Acceptor";
             acception->SetFailed(EINVAL, "Impossible! acception->user() MUST be Acceptor");
             return;
         }
-        
+
+        if (!am->TryAcquireConnectionSlot()) {
+            am->_rejected_connection_count.fetch_add(
+                1, butil::memory_order_relaxed);
+            LOG_EVERY_SECOND(WARNING)
+                << "Reject connection on " << acception->local_side()
+                << ": max_connections limit reached";
+            // in_fd closes the connection before Socket::Create(), protocol
+            // parsing or TLS authentication, without a protocol-specific reply.
+            continue;
+        }
+
         SocketId socket_id;
         SocketOptions options;
         options.keytable_pool = am->_keytable_pool;
@@ -287,42 +341,40 @@ void Acceptor::OnNewConnectionsUntilEAGAIN(Socket* acception) {
         options.initial_ssl_ctx = am->_ssl_ctx;
         options.socket_mode = am->_socket_mode;
         options.bthread_tag = am->_bthread_tag;
-        if (Socket::Create(options, &socket_id) != 0) {
+
+        // Input events can fail the Socket during Create(). Keep the creation
+        // reference until the Socket is registered so Join() waits for its
+        // BeforeRecycle() even if the peer disconnects immediately.
+        SocketUniquePtr sock;
+        if (Socket::Create(options, &socket_id, &sock) != 0) {
+            am->ReleaseConnectionSlot();
             LOG(ERROR) << "Fail to create Socket";
             continue;
         }
         in_fd.release(); // transfer ownership to socket_id
 
-        // There's a funny race condition here. After Socket::Create, messages
-        // from the socket are already handled and a RPC is possibly done
-        // before the socket is added into _socket_map below. This is found in
-        // ChannelTest.skip_parallel in test/brpc_channel_unittest.cpp (running
-        // on machines with few cores) where the _messenger.ConnectionCount()
-        // may surprisingly be 0 even if the RPC is already done.
-
-        SocketUniquePtr sock;
-        if (Socket::AddressFailedAsWell(socket_id, &sock) >= 0) {
-            bool is_running = true;
-            {
-                BAIDU_SCOPED_LOCK(am->_map_mutex);
-                is_running = (am->status() == RUNNING);
-                // Always add this socket into `_socket_map' whether it
-                // has been `SetFailed' or not, whether `Acceptor' is
-                // running or not. Otherwise, `Acceptor::BeforeRecycle'
-                // may be called (inside Socket::BeforeRecycled) after `Acceptor'
-                // has been destroyed
-                am->_socket_map.insert(socket_id, ConnectStatistics());
-            }
-            if (!is_running) {
-                LOG(WARNING) << "Acceptor on fd=" << acception->fd()
-                    << " has been stopped, discard newly created " << *sock;
-                sock->SetFailed(ELOGOFF, "Acceptor on fd=%d has been stopped, "
-                        "discard newly created %s", acception->fd(),
-                        sock->description().c_str());
-                return;
-            }
-        } // else: The socket has already been destroyed, Don't add its id
-          // into _socket_map
+        bool is_running;
+        bool registered;
+        {
+            BAIDU_SCOPED_LOCK(am->_map_mutex);
+            is_running = (am->status() == RUNNING);
+            // Register even if StopAccept() has already run.
+            registered = (am->_socket_map.insert(
+                socket_id, ConnectStatistics()) != nullptr);
+        }
+        if (!registered) {
+            am->ReleaseConnectionSlot();
+            sock->SetFailed(ENOMEM, "Fail to register accepted Socket");
+            continue;
+        }
+        if (!is_running) {
+            LOG(WARNING) << "Acceptor on fd=" << acception->fd()
+                << " has been stopped, discard newly created " << *sock;
+            sock->SetFailed(ELOGOFF, "Acceptor on fd=%d has been stopped, "
+                    "discard newly created %s", acception->fd(),
+                    sock->description().c_str());
+            return;
+        }
     }
 }
 
@@ -346,9 +398,10 @@ void Acceptor::BeforeRecycle(Socket* sock) {
         _empty_cond.Broadcast();
         return;
     }
-    // If a Socket could not be addressed shortly after its creation, it
-    // was not added into `_socket_map'.
-    _socket_map.erase(sock->id());
+    // The accept loop releases the slot if creation or registration fails.
+    if (_socket_map.erase(sock->id()) != 0) {
+        ReleaseConnectionSlot();
+    }
     if (_socket_map.empty()) {
         _empty_cond.Broadcast();
     }

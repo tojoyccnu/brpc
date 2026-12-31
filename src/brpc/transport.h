@@ -31,13 +31,13 @@ public:
         SocketUniquePtr s(static_cast<Socket*>(arg));
         const OnEdgeTrigger on_edge_trigger = s->_transport->GetOnEdgeTrigger();
         on_edge_trigger(s.get());
-        return NULL;
+        return nullptr;
     }
 
     static void* ProcessInputMessage(void* void_arg) {
         InputMessageBase* msg = static_cast<InputMessageBase*>(void_arg);
         msg->_process(msg);
-        return NULL;
+        return nullptr;
     }
     virtual ~Transport() = default;
     virtual void Init(Socket* socket, const SocketOptions& options) = 0;
@@ -48,11 +48,16 @@ public:
     virtual ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) = 0;
     virtual int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, timespec duetime) = 0;
     virtual void ProcessEvent(bthread_attr_t attr) = 0;
-    virtual void QueueMessage(InputMessageClosure& input_msg, int* num_bthread_created, bool last_msg) = 0;
+    // Count workers started with BTHREAD_NOSIGNAL so MessageBatch can flush
+    // them together. For the last message, event-driven transports may leave
+    // input_msg with the caller for inline execution.
+    virtual void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                              int* num_bthread_created) = 0;
     virtual void Debug(std::ostream &os) = 0;
+    virtual void OnTcpMessage() {}
 
     bool HasOnEdgeTrigger() {
-        return _on_edge_trigger != NULL;
+        return _on_edge_trigger != nullptr;
     }
     OnEdgeTrigger GetOnEdgeTrigger() {
         return _on_edge_trigger;

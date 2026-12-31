@@ -26,6 +26,7 @@
 #include <mesalink/openssl/x509.h>
 #endif
 #include <netinet/tcp.h>                         // getsockopt
+#include <utility>                               // std::exchange
 #include <gflags/gflags.h>
 #include "bthread/unstable.h"                    // bthread_timer_del
 #include "butil/fd_utility.h"                     // make_non_blocking
@@ -89,8 +90,8 @@ DEFINE_int32(ssl_handshake_timeout_ms, 5000,
 BRPC_VALIDATE_GFLAG(ssl_handshake_timeout_ms, PassValidate);
 
 DEFINE_int64(socket_max_unwritten_bytes, 64 * 1024 * 1024,
-             "Max unwritten bytes in each socket, if the limit is reached,"
-             " Socket.Write fails with EOVERCROWDED");
+             "Max unwritten bytes in each socket. Socket.Write fails with "
+             "EOVERCROWDED when the limit is reached.");
 
 DEFINE_int64(socket_max_streams_unconsumed_bytes, 0,
              "Max stream receivers' unconsumed bytes in one socket,"
@@ -208,30 +209,27 @@ public:
 };
 
 Socket::SharedPart::SharedPart(SocketId creator_socket_id2)
-    : socket_pool(NULL)
+    : socket_pool(nullptr)
     , creator_socket_id(creator_socket_id2)
     , num_continuous_connect_timeouts(0)
     , in_size(0)
     , in_num_messages(0)
     , out_size(0)
     , out_num_messages(0)
-    , extended_stat(NULL)
+    , extended_stat(nullptr)
     , recent_error_count(0) {
 }
 
 Socket::SharedPart::~SharedPart() {
     delete extended_stat;
-    extended_stat = NULL;
-    delete socket_pool.exchange(NULL, butil::memory_order_relaxed);
+    extended_stat = nullptr;
+    delete socket_pool.exchange(nullptr, butil::memory_order_relaxed);
 }
 
 void Socket::SharedPart::UpdateStatsEverySecond(int64_t now_ms) {
     ExtendedSocketStat* stat = extended_stat;
-    if (stat == NULL) {
-        stat = new (std::nothrow) ExtendedSocketStat;
-        if (stat == NULL) {
-            return;
-        }
+    if (stat == nullptr) {
+        stat = new ExtendedSocketStat;
         extended_stat = stat;
     }
 
@@ -284,7 +282,7 @@ void Socket::SharedPart::UpdateStatsEverySecond(int64_t now_ms) {
     }
 }
 
-SocketVarsCollector* g_vars = NULL;
+SocketVarsCollector* g_vars = nullptr;
 
 static pthread_once_t s_create_vars_once = PTHREAD_ONCE_INIT;
 static void CreateVars() {
@@ -314,7 +312,7 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
     static WriteRequest* const UNCONNECTED;
 
     butil::IOBuf data;
-    WriteRequest* next;
+    butil::atomic<WriteRequest*> next;
     bthread_id_t id_wait;
 
     void clear_and_set_control_bits(bool notify_on_success,
@@ -371,16 +369,17 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
                 butil::IOBuf dummy_buf;
                 // We don't care about the return value since the request
                 // is already failed.
-                (void)msg->AppendAndDestroySelf(&dummy_buf, NULL);
+                (void)msg->AppendAndDestroySelf(&dummy_buf, nullptr);
             }
-            set_pipelined_count_and_user_message(0, NULL, 0);
+            set_pipelined_count_and_user_message(0, nullptr, 0);
             return true;
         }
         return false;
     }
 
-    // Register pipelined_count and user_message
-    void Setup(Socket* s);
+    // Serialize and account for queued writes even after shutdown, when
+    // no response is expected and pipelined info must be skipped.
+    void Setup(Socket* s, bool after_shutdown);
     
 private:
     // Socket pointer and some control bits.
@@ -389,7 +388,7 @@ private:
     PackedPtr<SocketMessage> _pc_and_udmsg;
 };
 
-void Socket::WriteRequest::Setup(Socket* s) {
+void Socket::WriteRequest::Setup(Socket* s, bool after_shutdown) {
     SocketMessage* msg = user_message();
     if (msg) {
         clear_user_message();
@@ -398,18 +397,15 @@ void Socket::WriteRequest::Setup(Socket* s) {
             if (!st.ok()) {
                 // Abandon the request.
                 data.clear();
-                bthread_id_error2(id_wait, st.error_code(), st.error_cstr());
+                const bthread_id_t id = std::exchange(id_wait, INVALID_BTHREAD_ID);
+                bthread_id_error2(id, st.error_code(), st.error_cstr());
                 return;
             }
         }
-        const int64_t before_write =
-            s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
-        if (before_write + (int64_t)data.size() >= FLAGS_socket_max_unwritten_bytes) {
-            s->_overcrowded = true;
-        }
+        s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
     }
     const uint32_t pc = pipelined_count();
-    if (pc) {
+    if (pc && !after_shutdown) {
         // For positional correspondence between responses and requests,
         // which is common in cache servers: memcache, redis...
         // The struct will be popped when reading a message from the socket.
@@ -428,7 +424,7 @@ Socket::WriteRequest* const Socket::WriteRequest::UNCONNECTED =
 class Socket::EpollOutRequest : public SocketUser {
 public:
     EpollOutRequest() : fd(-1), timer_id(0)
-                      , on_epollout_event(NULL), data(NULL) {}
+                      , on_epollout_event(nullptr), data(nullptr) {}
 
     ~EpollOutRequest() override {
         // Remove the timer at last inside destructor to avoid
@@ -455,52 +451,55 @@ static const uint64_t AUTH_FLAG = (1ul << 32);
 Socket::Socket(Forbidden f)
     // must be even because Address() relies on evenness of version
     : VersionedRefWithId<Socket>(f)
-    , _shared_part(NULL)
+    , _shared_part(nullptr)
     , _nevent(0)
-    , _keytable_pool(NULL)
+    , _keytable_pool(nullptr)
     , _fd(-1)
     , _tos(0)
     , _reset_fd_real_us(-1)
-    , _on_edge_triggered_events(NULL)
+    , _reset_fd_monotonic_us(-1)
+    , _fd_version(0)
+    , _on_edge_triggered_events(nullptr)
     , _need_on_edge_trigger(false)
-    , _user(NULL)
-    , _conn(NULL)
+    , _user(nullptr)
+    , _conn(nullptr)
+    , _connect_deadline_us(-1)
     , _preferred_index(-1)
     , _hc_count(0)
-    , _last_msg_size(0)
-    , _avg_msg_size(0)
     , _last_readtime_us(0)
-    , _parsing_context(NULL)
+    , _parsing_context(nullptr)
+    , _parsing_stream_type(InputMessengerProcessor::STREAM_NONE)
     , _correlation_id(0)
     , _health_check_interval_s(-1)
     , _is_hc_related_ref_held(false)
     , _ninprocess(1)
     , _auth_flag_error(0)
     , _auth_id(INVALID_BTHREAD_ID)
-    , _auth_context(NULL)
+    , _auth_context(nullptr)
     , _ssl_state(SSL_UNKNOWN)
-    , _ssl_session(NULL)
+    , _ssl_session(nullptr)
     , _socket_mode(SOCKET_MODE_TCP)
     , _connection_type_for_progressive_read(CONNECTION_TYPE_UNKNOWN)
     , _controller_released_socket(false)
-    , _overcrowded(false)
     , _fail_me_at_server_stop(false)
+    , _idle_fail_ref_count(0)
     , _logoff_flag(false)
     , _error_code(0)
-    , _pipeline_q(NULL)
+    , _pipeline_q(nullptr)
     , _last_writetime_us(0)
     , _unwritten_bytes(0)
-    , _epollout_butex(NULL)
-    , _write_head(NULL)
+    , _epollout_butex(nullptr)
+    , _write_head(nullptr)
     , _is_write_shutdown(false)
-    , _stream_set(NULL)
+    , _stream_set(nullptr)
     , _total_streams_unconsumed_size(0)
     , _ninflight_app_health_check(0)
     , _tcp_user_timeout_ms(-1)
     , _http_request_method(HTTP_METHOD_GET) {
     CreateVarsOnce();
-    pthread_mutex_init(&_id_wait_list_mutex, NULL);
+    pthread_mutex_init(&_id_wait_list_mutex, nullptr);
     _epollout_butex = bthread::butex_create_checked<butil::atomic<int> >();
+    _fd_input_processor.Init(this, InputMessengerProcessor::STREAM_TCP_FD);
 }
 
 Socket::~Socket() {
@@ -540,8 +539,9 @@ void Socket::ReturnFailedWriteRequest(Socket::WriteRequest* p, int error_code,
 Socket::WriteRequest* Socket::ReleaseWriteRequestsExceptLast(
     Socket::WriteRequest* req, int error_code, const std::string& error_text) {
     WriteRequest* p = req;
-    while (p->next != NULL) {
-        WriteRequest* const saved_next = p->next;
+    while (p->next.load(butil::memory_order_relaxed) != nullptr) {
+        WriteRequest* const saved_next =
+            p->next.load(butil::memory_order_relaxed);
         ReturnFailedWriteRequest(p, error_code, error_text);
         p = saved_next;
     }
@@ -568,18 +568,21 @@ void Socket::ReleaseAllFailedWriteRequests(Socket::WriteRequest* req) {
             CancelUnwrittenBytes(req->data.size());
         }
         req->data.clear();  // MUST, otherwise IsWriteComplete is false
-    } while (!IsWriteComplete(req, true, NULL));
+    } while (!IsWriteComplete(req, true, nullptr));
     ReturnFailedWriteRequest(req, error_code, error_text);
 }
 
 int Socket::ResetFileDescriptor(int fd) {
     // Reset message sizes when fd is changed.
-    _last_msg_size = 0;
-    _avg_msg_size = 0;
+    _fd_input_processor.ResetMsgSizeStats();
     // MUST store `_fd' before adding itself into epoll device to avoid
     // race conditions with the callback function inside epoll
+    static butil::atomic<uint64_t> BAIDU_CACHELINE_ALIGNMENT fd_version(0);
+    _fd_version.store(fd_version.fetch_add(1, butil::memory_order_relaxed),
+                      butil::memory_order_relaxed);
     _fd.store(fd, butil::memory_order_release);
-    _reset_fd_real_us = butil::cpuwide_time_us();
+    _reset_fd_real_us.store(butil::gettimeofday_us(), butil::memory_order_relaxed);
+    _reset_fd_monotonic_us.store(butil::cpuwide_time_us(), butil::memory_order_relaxed);
     if (!ValidFileDescriptor(fd)) {
         return 0;
     }
@@ -622,22 +625,6 @@ void Socket::SetSocketOptions(int fd) {
     if (_tos > 0 &&
         setsockopt(fd, IPPROTO_IP, IP_TOS, &_tos, sizeof(_tos)) != 0) {
         PLOG(ERROR) << "Fail to set tos of fd=" << fd << " to " << _tos;
-    }
-
-    if (FLAGS_socket_send_buffer_size > 0) {
-        int buff_size = FLAGS_socket_send_buffer_size;
-        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buff_size, sizeof(buff_size)) != 0) {
-            PLOG(ERROR) << "Fail to set sndbuf of fd=" << fd << " to "
-                        << buff_size;
-        }
-    }
-
-    if (FLAGS_socket_recv_buffer_size > 0) {
-        int buff_size = FLAGS_socket_recv_buffer_size;
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buff_size, sizeof(buff_size)) != 0) {
-            PLOG(ERROR) << "Fail to set rcvbuf of fd=" << fd << " to "
-                        << buff_size;
-        }
     }
 
 #if defined(OS_LINUX)
@@ -710,11 +697,34 @@ void Socket::SetSocketOptions(int fd) {
 #endif
 }
 
+void SetSocketBufferOptions(int fd) {
+    if (FLAGS_socket_send_buffer_size > 0) {
+        int buff_size = FLAGS_socket_send_buffer_size;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buff_size, sizeof(buff_size)) != 0) {
+            PLOG(ERROR) << "Fail to set sndbuf of fd=" << fd << " to "
+                        << buff_size;
+        }
+    }
+
+    if (FLAGS_socket_recv_buffer_size > 0) {
+        int buff_size = FLAGS_socket_recv_buffer_size;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buff_size, sizeof(buff_size)) != 0) {
+            PLOG(ERROR) << "Fail to set rcvbuf of fd=" << fd << " to "
+                        << buff_size;
+        }
+    }
+}
+
 // SocketId = 32-bit version + 32-bit slot.
 //   version: from version part of _versioned_nref, must be an EVEN number.
 //   slot: designated by ResourcePool.
 int Socket::Create(const SocketOptions& options, SocketId* id) {
     return VersionedRefWithId<Socket>::Create(id, options);
+}
+
+int Socket::Create(const SocketOptions& options, SocketId* id,
+                   SocketUniquePtr* ptr) {
+    return VersionedRefWithId<Socket>::Create(id, ptr, options);
 }
 
 int Socket::OnCreated(const SocketOptions& options) {
@@ -730,25 +740,28 @@ int Socket::OnCreated(const SocketOptions& options) {
     // start build the transport
     _socket_mode = options.socket_mode;
     _transport = TransportFactory::CreateTransport(options.socket_mode);
-    CHECK(NULL != _transport);
+    CHECK(nullptr != _transport);
     _transport->Init(this, options);
 
     g_vars->nsocket << 1;
-    CHECK(NULL == _shared_part.load(butil::memory_order_relaxed));
+    CHECK(nullptr == _shared_part.load(butil::memory_order_relaxed));
     _nevent.store(0, butil::memory_order_relaxed);
     _keytable_pool = options.keytable_pool;
     _tos = 0;
     _remote_side = options.remote_side;
     _local_side = options.local_side;
+    _bind_local_side = options.local_side;
     _device_name = options.device_name;
     _on_edge_triggered_events = options.on_edge_triggered_events;
     _need_on_edge_trigger = options.need_on_edge_trigger;
     _user = options.user;
     _conn = options.conn;
-    _app_connect = _transport->Connect();
-    _preferred_index = -1;
+    _connect_deadline_us = -1;
+    set_preferred_index(-1);
     _hc_count = 0;
-    CHECK(_read_buf.empty());
+    CHECK(_fd_input_processor.read_buf().empty());
+    _parsing_stream_type.store(InputMessengerProcessor::STREAM_NONE,
+                               butil::memory_order_relaxed);
     const int64_t cpuwide_now = butil::cpuwide_time_us();
     _last_readtime_us.store(cpuwide_now, butil::memory_order_relaxed);
     reset_parsing_context(options.initial_parsing_context);
@@ -758,7 +771,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _is_hc_related_ref_held = false;
     _ninprocess.store(1, butil::memory_order_relaxed);
     _auth_flag_error.store(0, butil::memory_order_relaxed);
-    const int rc2 = bthread_id_create(&_auth_id, NULL, NULL);
+    const int rc2 = bthread_id_create(&_auth_id, nullptr, nullptr);
     if (rc2) {
         LOG(ERROR) << "Fail to create auth_id: " << berror(rc2);
         SetFailed(rc2, "Fail to create auth_id: %s", berror(rc2));
@@ -766,14 +779,15 @@ int Socket::OnCreated(const SocketOptions& options) {
     }
     _force_ssl = options.force_ssl;
     // Disable SSL check if there is no SSL context
-    _ssl_state = (options.initial_ssl_ctx == NULL ? SSL_OFF : SSL_UNKNOWN);
-    _ssl_session = NULL;
+    _ssl_state = (options.initial_ssl_ctx == nullptr ? SSL_OFF : SSL_UNKNOWN);
+    _ssl_session = nullptr;
     _ssl_ctx = options.initial_ssl_ctx;
+    _app_connect = _transport->Connect();
     _connection_type_for_progressive_read = CONNECTION_TYPE_UNKNOWN;
     _controller_released_socket.store(false, butil::memory_order_relaxed);
-    _overcrowded = false;
     // Maybe non-zero for RTMP connections.
     _fail_me_at_server_stop = false;
+    _idle_fail_ref_count.store(0, butil::memory_order_relaxed);
     _logoff_flag.store(false, butil::memory_order_relaxed);
     _error_code = 0;
     _agent_socket_id.store(INVALID_SOCKET_ID, butil::memory_order_relaxed);
@@ -790,12 +804,32 @@ int Socket::OnCreated(const SocketOptions& options) {
     _unwritten_bytes.store(0, butil::memory_order_relaxed);
     _keepalive_options = options.keepalive_options;
     _tcp_user_timeout_ms = options.tcp_user_timeout_ms;
-    CHECK(NULL == _write_head.load(butil::memory_order_relaxed));
-    _is_write_shutdown = false;
+    _http_request_method = HTTP_METHOD_GET;
+    CHECK(nullptr == _write_head.load(butil::memory_order_relaxed));
+    SetWriteShutdown(false);
+    // EndPoint::port is a type tag for IPv6/UDS, not a network port.
+    // Normalize only IP ports and leave Unix-domain addresses intact.
+    if (!butil::is_endpoint_extended(_bind_local_side)) {
+        _bind_local_side.port = 0;
+    } else if (butil::get_endpoint_type(_bind_local_side) == AF_INET6) {
+        sockaddr_storage addr{};
+        socklen_t addr_size = 0;
+        if (butil::endpoint2sockaddr(_bind_local_side, &addr, &addr_size) != 0) {
+            SetFailed(EINVAL, "Fail to get client binding sockaddr from %s",
+                      butil::endpoint2str(_bind_local_side).c_str());
+            return -1;
+        }
+        reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port = 0;
+        if (butil::sockaddr2endpoint(&addr, addr_size, &_bind_local_side) != 0) {
+            SetFailed(ENOMEM, "Fail to create client binding endpoint from %s",
+                      butil::endpoint2str(_bind_local_side).c_str());
+            return -1;
+        }
+    }
     int fd = options.fd;
     if (!ValidFileDescriptor(fd) && options.connect_on_create) {
         // Connect on create.
-        fd = DoConnect(options.connect_abstime, NULL, NULL);
+        fd = DoConnect(options.connect_abstime, nullptr, nullptr);
         if (fd < 0) {
             PLOG(ERROR) << "Fail to connect to " << options.remote_side;
             int error_code = errno != 0 ? errno : EHOSTDOWN;
@@ -829,23 +863,17 @@ void Socket::BeforeRecycled() {
     }
     if (_conn) {
         SocketConnection* const saved_conn = _conn;
-        _conn = NULL;
+        _conn = nullptr;
         saved_conn->BeforeRecycle(this);
     }
-    if (_user) {
-        SocketUser* const saved_user = _user;
-        _user = NULL;
-        saved_user->BeforeRecycle(this);
-    }
-    SharedPart* sp = _shared_part.exchange(NULL, butil::memory_order_acquire);
+    SocketUser* const saved_user = _user;
+    _user = nullptr;
+
+    SharedPart* sp = _shared_part.exchange(nullptr, butil::memory_order_acquire);
     if (sp) {
         sp->RemoveRefManually();
     }
 
-    // Reset `_io_event' at the end.
-    BRPC_SCOPE_EXIT {
-        _io_event.Reset();
-    };
     const int prev_fd = _fd.exchange(-1, butil::memory_order_relaxed);
     if (ValidFileDescriptor(prev_fd)) {
         if (_transport->HasOnEdgeTrigger()) {
@@ -857,8 +885,8 @@ void Socket::BeforeRecycled() {
         }
     }
     _transport->Release();
-    reset_parsing_context(NULL);
-    _read_buf.clear();
+    reset_parsing_context(nullptr);
+    _fd_input_processor.Reset();
 
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
@@ -867,19 +895,19 @@ void Socket::BeforeRecycled() {
 
     if (_ssl_session) {
         SSL_free(_ssl_session);
-        _ssl_session = NULL;
+        _ssl_session = nullptr;
     }
 
-    _ssl_ctx = NULL;
+    _ssl_ctx = nullptr;
 
     delete _pipeline_q;
-    _pipeline_q = NULL;
+    _pipeline_q = nullptr;
 
     delete _auth_context;
-    _auth_context = NULL;
+    _auth_context = nullptr;
 
     delete _stream_set;
-    _stream_set = NULL;
+    _stream_set = nullptr;
 
     const SocketId asid = _agent_socket_id.load(butil::memory_order_relaxed);
     if (asid != INVALID_SOCKET_ID) {
@@ -888,7 +916,14 @@ void Socket::BeforeRecycled() {
             ptr->ReleaseAdditionalReference();
         }
     }
+    _io_event.Reset();
     g_vars->nsocket << -1;
+
+    // Acceptor::Join() may return as soon as BeforeRecycle() notifies it.
+    // Close the listening fd and finish cleanup before waking the caller.
+    if (saved_user) {
+        saved_user->BeforeRecycle(this);
+    }
 }
 
 void Socket::OnFailed(int error_code, const std::string& error_text) {
@@ -906,7 +941,7 @@ void Socket::OnFailed(int error_code, const std::string& error_text) {
         StartHealthCheck(id(), GetOrNewSharedPart()->circuit_breaker.isolation_duration_ms());
     }
     // Wake up all threads waiting on EPOLLOUT when closing fd
-    _epollout_butex->fetch_add(1, butil::memory_order_relaxed);
+    _epollout_butex->fetch_add(1, butil::memory_order_release);
     bthread::butex_wake_all(_epollout_butex);
 
     // Wake up all unresponded RPC.
@@ -914,12 +949,12 @@ void Socket::OnFailed(int error_code, const std::string& error_text) {
         &_id_wait_list, error_code, error_text,
         &_id_wait_list_mutex));
     ResetAllStreams(error_code, error_text);
-    // _app_connect shouldn't be set to NULL in SetFailed otherwise
+    // _app_connect shouldn't be set to nullptr in SetFailed otherwise
     // HC is always not supported.
     // FIXME: Design a better interface for AppConnect
     // if (_app_connect) {
     //     AppConnect* const saved_app_connect = _app_connect;
-    //     _app_connect = NULL;
+    //     _app_connect = nullptr;
     //     saved_app_connect->StopConnect(this);
     // }
 }
@@ -1010,23 +1045,25 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     }
     _transport->Reset(expected_nref);
 
+    // Clear the runtime endpoint, keeping the configured binding intact.
     _local_side = butil::EndPoint();
     if (_ssl_session) {
         SSL_free(_ssl_session);
-        _ssl_session = NULL;
+        _ssl_session = nullptr;
     }        
     _ssl_state = SSL_UNKNOWN;
     _nevent.store(0, butil::memory_order_relaxed);
     // parsing_context is very likely to be associated with the fd,
     // removing it is a safer choice and required by http2.
-    reset_parsing_context(NULL);
-    // Must clear _read_buf otehrwise even if the connections is recovered,
-    // the kept old data is likely to make parsing fail.
-    _read_buf.clear();
+    reset_parsing_context(nullptr);
+    _parsing_stream_type.store(InputMessengerProcessor::STREAM_NONE,
+                               butil::memory_order_relaxed);
+    // Discard partial messages and buffered bytes from the old connection.
+    _fd_input_processor.Reset();
     _ninprocess.store(1, butil::memory_order_relaxed);
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
-    const int rc = bthread_id_create(&_auth_id, NULL, NULL);
+    const int rc = bthread_id_create(&_auth_id, nullptr, nullptr);
     if (rc != 0) {
         LOG(FATAL) << "Fail to create _auth_id, " << berror(rc);
         return -1;
@@ -1036,6 +1073,7 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     _last_readtime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _last_writetime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _logoff_flag.store(false, butil::memory_order_relaxed);
+    SetWriteShutdown(false);
     {
         BAIDU_SCOPED_LOCK(_pipeline_mutex);
         if (_pipeline_q) {
@@ -1090,10 +1128,11 @@ int Socket::ReleaseReferenceIfIdle(int idle_seconds) {
     LOG_IF(WARNING, FLAGS_log_idle_connection_close)
         << "Close " << *this << " due to no data transmission for "
         << idle_seconds << " seconds";
-    if (shall_fail_me_at_server_stop()) {
-        // sockets for streaming purposes (say RTMP) are probably referenced
-        // by many places, ReleaseAdditionalReference() cannot notify other
-        // places to release refs, SetFailed() is a must.
+    if (shall_fail_me_at_server_stop() || shall_fail_me_at_idle_timeout()) {
+        // sockets for streaming purposes (say RTMP) or holding deferred
+        // responses are probably referenced by other places,
+        // ReleaseAdditionalReference() cannot notify other places to release
+        // refs, SetFailed() is a must.
         return SetFailed(EUNUSED, "No data transmission for %d seconds",
                          idle_seconds);
     }
@@ -1102,12 +1141,12 @@ int Socket::ReleaseReferenceIfIdle(int idle_seconds) {
 
 
 int Socket::SetFailed() {
-    return SetFailed(EFAILEDSOCKET, NULL);
+    return SetFailed(EFAILEDSOCKET, nullptr);
 }
 
 int Socket::SetFailed(int error_code, const char* error_fmt, ...) {
     std::string error_text;
-    if (error_fmt != NULL) {
+    if (error_fmt != nullptr) {
         va_list ap;
         va_start(ap, error_fmt);
         butil::string_vprintf(&error_text, error_fmt, ap);
@@ -1122,7 +1161,7 @@ int Socket::SetFailed(SocketId id) {
         return -1;
     }
 
-    return ptr->SetFailed(EFAILEDSOCKET, NULL);
+    return ptr->SetFailed(EFAILEDSOCKET, nullptr);
 }
 
 void Socket::NotifyOnFailed(bthread_id_t id) {
@@ -1145,7 +1184,7 @@ void Socket::NotifyOnFailed(bthread_id_t id) {
 int Socket::Status(SocketId id, int32_t* nref) {
     const butil::ResourceId<Socket> slot = SlotOfVRefId<Socket>(id);
     Socket* const m = address_resource(slot);
-    if (m != NULL) {
+    if (m != nullptr) {
         const uint64_t vref = m->versioned_ref();
         if (VersionOfVRef(vref) == VersionOfVRefId(id)) {
             if (nref) {
@@ -1165,7 +1204,7 @@ int Socket::Status(SocketId id, int32_t* nref) {
 // Check if there're new requests appended.
 // If yes, point old_head to reversed new requests and return false;
 // If no:
-//    old_head is fully written, set _write_head to NULL and return true;
+//    old_head is fully written, set _write_head to nullptr and return true;
 //    old_head is not written yet, keep _write_head unchanged and return false;
 // `old_head' is last new_head got from this function or (in another word)
 // tail of current writing list.
@@ -1173,18 +1212,21 @@ int Socket::Status(SocketId id, int32_t* nref) {
 bool Socket::IsWriteComplete(Socket::WriteRequest* old_head,
                              bool singular_node,
                              Socket::WriteRequest** new_tail) {
-    CHECK(NULL == old_head->next);
-    // Try to set _write_head to NULL to mark that the write is done.
+    CHECK(nullptr == old_head->next.load(butil::memory_order_relaxed));
+    // Try to set _write_head to nullptr to mark that the write is done.
     WriteRequest* new_head = old_head;
-    WriteRequest* desired = NULL;
+    WriteRequest* desired = nullptr;
     bool return_when_no_more = true;
     if (!old_head->data.empty() || !singular_node) {
         desired = old_head;
         // Write is obviously not complete if old_head is not fully written.
         return_when_no_more = false;
     }
-    if (_write_head.compare_exchange_strong(
-            new_head, desired, butil::memory_order_acquire)) {
+    // Release the writer's state when making the queue idle. On failure,
+    // acquire the initialization of the newly published requests.
+    if (_write_head.compare_exchange_strong(new_head, desired,
+                                            butil::memory_order_acq_rel,
+                                            butil::memory_order_acquire)) {
         // No one added new requests.
         if (new_tail) {
             *new_tail = old_head;
@@ -1197,47 +1239,47 @@ bool Socket::IsWriteComplete(Socket::WriteRequest* old_head,
 
     // Someone added new requests.
     // Reverse the list until old_head.
-    WriteRequest* tail = NULL;
+    WriteRequest* tail = nullptr;
     WriteRequest* p = new_head;
     do {
-        while (p->next == WriteRequest::UNCONNECTED) {
+        WriteRequest* saved_next;
+        while ((saved_next = p->next.load(butil::memory_order_acquire)) ==
+               WriteRequest::UNCONNECTED) {
             // TODO(gejun): elaborate this
             sched_yield();
         }
-        WriteRequest* const saved_next = p->next;
-        p->next = tail;
+        p->next.store(tail, butil::memory_order_relaxed);
         tail = p;
         p = saved_next;
-        CHECK(p != NULL);
+        CHECK(p != nullptr);
     } while (p != old_head);
 
     // Link old list with new list.
-    old_head->next = tail;
-    // Call Setup() from oldest to newest, notice that the calling sequence
-    // matters for protocols using pipelined_count, this is why we don't
-    // call Setup in above loop which is from newest to oldest.
-    for (WriteRequest* q = tail; q; q = q->next) {
-        q->Setup(this);
-    }
+    old_head->next.store(tail, butil::memory_order_relaxed);
     if (new_tail) {
         *new_tail = new_head;
     }
     return false;
 }
 
-int Socket::WaitEpollOut(int fd, bool pollin, const timespec* abstime) {
+int Socket::WaitEpollOut(int fd, bool pollin, const timespec* abstime, bool check_failed) {
     if (!ValidFileDescriptor(fd)) {
         return 0;
     }
-    // Do not need to check addressable since it will be called by
-    // health checker which called `SetFailed' before
-    const int expected_val = _epollout_butex->load(butil::memory_order_relaxed);
+    // Snapshot before checking Failed(): an earlier cancellation is visible
+    // through the release in OnFailed(), while a later one changes the value
+    // or wakes butex_wait. Health checks deliberately skip this check.
+    int expected_val = _epollout_butex->load(butil::memory_order_acquire);
+    if (check_failed && Failed()) {
+        errno = ECANCELED;
+        return -1;
+    }
     if (_io_event.RegisterEvent(fd, pollin) != 0) {
         return -1;
     }
 
     int rc = bthread::butex_wait(_epollout_butex, expected_val, abstime);
-    const int saved_errno = errno;
+    int saved_errno = errno;
     if (rc < 0 && errno == EWOULDBLOCK) {
         // Could be writable or spurious wakeup
         rc = 0;
@@ -1245,21 +1287,26 @@ int Socket::WaitEpollOut(int fd, bool pollin, const timespec* abstime) {
     // Ignore return value since `fd' might have been removed
     // by `RemoveConsumer' in `SetFailed'
     butil::ignore_result(_io_event.UnregisterEvent(fd, pollin));
+    if (check_failed && Failed()) {
+        errno = ECANCELED;
+        return -1;
+    }
     errno = saved_errno;
     // Could be writable or spurious wakeup (by former epollout)
     return rc;
 }
 
 int Socket::Connect(const timespec* abstime,
-                    int (*on_connect)(int, int, void*), void* data) {
+                    int (*on_connect)(int, int, void*), void* data,
+                    bool check_failed) {
     if (_ssl_ctx) {
         _ssl_state = SSL_CONNECTING;
     } else {
         _ssl_state = SSL_OFF;
     }
     struct sockaddr_storage serv_addr;
-    socklen_t addr_size = 0;
-    if (butil::endpoint2sockaddr(remote_side(), &serv_addr, &addr_size) != 0) {
+    socklen_t serv_addr_size = 0;
+    if (butil::endpoint2sockaddr(remote_side(), &serv_addr, &serv_addr_size) != 0) {
         PLOG(ERROR) << "Fail to get sockaddr";
         return -1;
     }
@@ -1271,6 +1318,8 @@ int Socket::Connect(const timespec* abstime,
     CHECK_EQ(0, butil::make_close_on_exec(sockfd));
     // We need to do async connect (to manage the timeout by ourselves).
     CHECK_EQ(0, butil::make_non_blocking(sockfd));
+    // Socket buffer sizes need to be set before connect.
+    brpc::SetSocketBufferOptions(sockfd);
     if (!_device_name.empty()) {
 #ifdef SO_BINDTODEVICE
         if (setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE,
@@ -1285,29 +1334,26 @@ int Socket::Connect(const timespec* abstime,
         return -1;
 #endif
     }
-    if (local_side().ip != butil::IP_ANY) {
-        struct sockaddr_storage cli_addr;
-        if (butil::endpoint2sockaddr(local_side(), &cli_addr, &addr_size) != 0) {
+    // Use the configured endpoint, not the runtime endpoint from getsockname().
+    if (butil::is_endpoint_extended(_bind_local_side) || _bind_local_side.ip != butil::IP_ANY) {
+        struct sockaddr_storage cli_addr{};
+        socklen_t cli_addr_size = 0;
+        if (butil::endpoint2sockaddr(_bind_local_side, &cli_addr, &cli_addr_size) != 0) {
             PLOG(ERROR) << "Fail to get client sockaddr";
             return -1;
         }
-        if (::bind(sockfd, (struct sockaddr*)&cli_addr, addr_size) != 0) {
-            PLOG(ERROR) << "Fail to bind client socket, errno=" << strerror(errno);
+        if (::bind(sockfd, (struct sockaddr*)&cli_addr, cli_addr_size) != 0) {
+            PLOG(ERROR) << "Fail to bind client socket";
             return -1;
         }
     }
-    const int rc = ::connect(
-        sockfd, (struct sockaddr*)&serv_addr, addr_size);
+    const int rc = ::connect(sockfd, (struct sockaddr*)&serv_addr, serv_addr_size);
     if (rc != 0 && errno != EINPROGRESS) {
         PLOG(WARNING) << "Fail to connect to " << remote_side();
         return -1;
     }
     if (on_connect) {
-        EpollOutRequest* req = new(std::nothrow) EpollOutRequest;
-        if (req == NULL) {
-            LOG(FATAL) << "Fail to new EpollOutRequest";
-            return -1;
-        }
+        EpollOutRequest* req = new EpollOutRequest;
         req->fd = sockfd;
         req->timer_id = 0;
         req->on_epollout_event = on_connect;
@@ -1357,7 +1403,7 @@ int Socket::Connect(const timespec* abstime,
         }
         
     } else {
-        if (WaitEpollOut(sockfd, false, abstime) != 0) {
+        if (WaitEpollOut(sockfd, false, abstime, check_failed) != 0) {
             PLOG(WARNING) << "Fail to wait EPOLLOUT of fd=" << sockfd;
             return -1;
         }
@@ -1409,6 +1455,7 @@ int Socket::ConnectIfNot(const timespec* abstime, WriteRequest* req) {
     if (_fd.load(butil::memory_order_consume) >= 0) {
        return 0;
     }
+    _connect_deadline_us = abstime ? butil::timespec_to_microseconds(*abstime) : -1;
     // Set tag for client side socket
     _io_event.set_bthread_tag(bthread_self_tag());
     // Have to hold a reference for `req'
@@ -1441,7 +1488,7 @@ int Socket::OnOutputEvent(void* user_data, uint32_t,
     }
 
     EpollOutRequest* req = dynamic_cast<EpollOutRequest*>(s->user());
-    if (req != NULL) {
+    if (req != nullptr) {
         return s->HandleEpollOutRequest(0, req);
     }
     
@@ -1459,7 +1506,7 @@ void Socket::HandleEpollOutTimeout(void* arg) {
         return;
     }
     EpollOutRequest* req = dynamic_cast<EpollOutRequest*>(s->user());
-    if (req == NULL) {
+    if (req == nullptr) {
         LOG(FATAL) << "Impossible! SocketUser MUST be EpollOutRequest here";
         return;
     }
@@ -1481,14 +1528,17 @@ int Socket::HandleEpollOutRequest(int error_code, EpollOutRequest* req) {
 
 void Socket::AfterAppConnected(int err, void* data) {
     WriteRequest* req = static_cast<WriteRequest*>(data);
+    Socket* const socket = req->get_socket();
+    if (err == 0 && socket->Failed()) {
+        err = EFAILEDSOCKET;
+    }
     if (err == 0) {
-        Socket* const s = req->get_socket();
-        SharedPart* sp = s->GetSharedPart();
+        SharedPart* sp = socket->GetSharedPart();
         if (sp) {
             sp->num_continuous_connect_timeouts.store(0, butil::memory_order_relaxed);
         }
         // requests are not setup yet. check the comment on Setup() in Write()
-        req->Setup(s);
+        req->Setup(socket, false);
         bthread_t th;
         bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
         bthread_attr_set_name(&attr, "KeepWrite");
@@ -1498,7 +1548,7 @@ void Socket::AfterAppConnected(int err, void* data) {
             KeepWrite(req);
         }
     } else {
-        SocketUniquePtr s(req->get_socket());
+        SocketUniquePtr s(socket);
         if (err == ETIMEDOUT) {
             SharedPart* sp = s->GetOrNewSharedPart();
             if (sp->num_continuous_connect_timeouts.fetch_add(
@@ -1521,7 +1571,7 @@ void Socket::AfterAppConnected(int err, void* data) {
 static void* RunClosure(void* arg) {
     google::protobuf::Closure* done = (google::protobuf::Closure*)arg;
     done->Run();
-    return NULL;
+    return nullptr;
 }
 
 int Socket::KeepWriteIfConnected(int fd, int err, void* data) {
@@ -1551,7 +1601,7 @@ void Socket::CheckConnectedAndKeepWrite(int fd, int err, void* data) {
     butil::fd_guard sockfd(fd);
     WriteRequest* req = static_cast<WriteRequest*>(data);
     Socket* s = req->get_socket();
-    if (NULL == s->_conn) {
+    if (nullptr == s->_conn) {
         CHECK_GE(sockfd, 0);
     }
     if (err == 0 && s->CheckConnected(sockfd) == 0
@@ -1607,7 +1657,7 @@ int Socket::ConductError(bthread_id_t id_wait) {
 
 X509* Socket::GetPeerCertificate() const {
     if (ssl_state() != SSL_CONNECTED) {
-        return NULL;
+        return nullptr;
     }
     BAIDU_SCOPED_LOCK(_ssl_session_mutex);
     return SSL_get_peer_certificate(_ssl_session);
@@ -1618,7 +1668,10 @@ int Socket::Write(butil::IOBuf* data, const WriteOptions* options_in) {
     if (options_in) {
         opt = *options_in;
     }
-    if (data->empty()) {
+    // An auth write (opt.auth_flags != 0) may carry an empty data buffer: some
+    // protocols (e.g. mysql) read the server greeting first and send their real
+    // bytes from the connection-phase handler, not from `data` here.
+    if (data->empty() && !opt.auth_flags) {
         return SetError(opt.id_wait, EINVAL);
     }
     if (opt.pipelined_count > MAX_PIPELINED_COUNT) {
@@ -1633,7 +1686,7 @@ int Socket::Write(butil::IOBuf* data, const WriteOptions* options_in) {
         }
     }
 
-    if (!opt.ignore_eovercrowded && _overcrowded) {
+    if (!opt.ignore_eovercrowded && is_overcrowded()) {
         return SetError(opt.id_wait, EOVERCROWDED);
     }
 
@@ -1644,8 +1697,8 @@ int Socket::Write(butil::IOBuf* data, const WriteOptions* options_in) {
 
     req->data.swap(*data);
     // Set `req->next' to UNCONNECTED so that the KeepWrite thread will
-    // wait until it points to a valid WriteRequest or NULL.
-    req->next = WriteRequest::UNCONNECTED;
+    // wait until it points to a valid WriteRequest or nullptr.
+    req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
     req->id_wait = opt.id_wait;
     req->clear_and_set_control_bits(opt.notify_on_success, opt.shutdown_write);
     req->set_pipelined_count_and_user_message(
@@ -1671,7 +1724,7 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
         }
     }
     
-    if (!opt.ignore_eovercrowded && _overcrowded) {
+    if (!opt.ignore_eovercrowded && is_overcrowded()) {
         return SetError(opt.id_wait, EOVERCROWDED);
     }
     
@@ -1681,8 +1734,8 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
     }
 
     // Set `req->next' to UNCONNECTED so that the KeepWrite thread will
-    // wait until it points to a valid WriteRequest or NULL.
-    req->next = WriteRequest::UNCONNECTED;
+    // wait until it points to a valid WriteRequest or nullptr.
+    req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
     req->id_wait = opt.id_wait;
     req->clear_and_set_control_bits(opt.notify_on_success, opt.shutdown_write);
     req->set_pipelined_count_and_user_message(
@@ -1691,16 +1744,16 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
 }
 
 int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
-    // Release fence makes sure the thread getting request sees *req
-    WriteRequest* const prev_head =
-        _write_head.exchange(req, butil::memory_order_release);
-    if (prev_head != NULL) {
+    // Publish *req, and acquire the previous writer's state when taking
+    // ownership of an idle queue.
+    WriteRequest* const prev_head = _write_head.exchange(req, butil::memory_order_acq_rel);
+    if (prev_head != nullptr) {
         // Someone is writing to the fd. The KeepWrite thread may spin
         // until req->next to be non-UNCONNECTED. This process is not
         // lock-free, but the duration is so short(1~2 instructions,
         // depending on compiler) that the spin rarely occurs in practice
         // (I've not seen any spin in highly contended tests).
-        req->next = prev_head;
+        req->next.store(prev_head, butil::memory_order_release);
         return 0;
     }
 
@@ -1713,13 +1766,16 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     int ret = 0;
 
     // We've got the right to write.
-    req->next = NULL;
+    req->next.store(nullptr, butil::memory_order_relaxed);
 
     // Fast fail when write has been shutdown.
-    if (_is_write_shutdown) {
+    if (IsWriteShutdown()) {
+        saved_errno = ESHUTDOWNWRITE;
         goto FAIL_TO_WRITE;
     }
-    _is_write_shutdown = req->need_shutdown_write();
+    if (req->need_shutdown_write()) {
+        SetWriteShutdown(true);
+    }
     
     // Connect to remote_side() if not.
     ret = ConnectIfNot(opt.abstime, req);
@@ -1736,7 +1792,7 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // NOTE: Setup() MUST be called after Connect which may call app_connect,
     // which is assumed to run before any SocketMessage.AppendAndDestroySelf()
     // in some protocols(namely RTMP).
-    req->Setup(this);
+    req->Setup(this, false);
     
     if (opt.write_in_background || ssl_state() != SSL_OFF) {
         // Writing into SSL may block the current bthread, always write
@@ -1765,7 +1821,7 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     } else {
         AddOutputBytes(nw);
     }
-    if (IsWriteComplete(req, true, NULL)) {
+    if (IsWriteComplete(req, true, nullptr)) {
         ReturnSuccessfulWriteRequest(req);
         return 0;
     }
@@ -1781,10 +1837,11 @@ KEEPWRITE_IN_BACKGROUND:
     return 0;
 
 FAIL_TO_WRITE:
-    // `SetFailed' before `ReturnFailedWriteRequest' (which will calls
-    // `on_reset' callback inside the id object) so that we immediately
-    // know this socket has failed inside the `on_reset' callback
     ReleaseAllFailedWriteRequests(req);
+    // Releasing the request already reports its failure to id_wait.
+    if (opt.id_wait != INVALID_BTHREAD_ID) {
+        return 0;
+    }
     errno = saved_errno;
     return -1;
 }
@@ -1797,16 +1854,19 @@ void* Socket::KeepWrite(void* void_arg) {
     SocketUniquePtr s(req->get_socket());
 
     // When error occurs, spin until there's no more requests instead of
-    // returning directly otherwise _write_head is permantly non-NULL which
+    // returning directly otherwise _write_head is permantly non-nullptr which
     // makes later Write() abnormal.
-    WriteRequest* cur_tail = NULL;
-    do {
+    WriteRequest* cur_tail = nullptr;
+    // The first request is already set up. StartWrite may have linked more.
+    WriteRequest* first_unprepared = req->next.load(butil::memory_order_relaxed);
+    while (!s->Failed()) {
         // req was written, skip it.
         bool need_shutdown = false;
-        if (req->next != NULL && req->data.empty()) {
+        if (req->next.load(butil::memory_order_relaxed) != nullptr &&
+            req->data.empty()) {
             WriteRequest* const saved_req = req;
             need_shutdown = req->need_shutdown_write();
-            req = req->next;
+            req = req->next.load(butil::memory_order_relaxed);
             s->ReturnSuccessfulWriteRequest(saved_req);
         }
         if (need_shutdown) {
@@ -1814,6 +1874,15 @@ void* Socket::KeepWrite(void* void_arg) {
             break;
         }
 
+        // Set up newly linked requests in FIFO order. The shutdown request
+        // itself can still have a response, but later requests cannot.
+        for (WriteRequest* q = first_unprepared; q != nullptr;
+             q = q->next.load(butil::memory_order_relaxed)) {
+            q->Setup(s.get(), s->IsWriteShutdown());
+            if (q->need_shutdown_write()) {
+                s->SetWriteShutdown(true);
+            }
+        }
         const ssize_t nw = s->DoWrite(req);
         if (nw < 0) {
             if (errno != EAGAIN && errno != EOVERCROWDED) {
@@ -1827,10 +1896,11 @@ void* Socket::KeepWrite(void* void_arg) {
             s->AddOutputBytes(nw);
         }
         // Release WriteRequest until non-empty data, last request or shutdown write.
-        while (req->next != NULL && req->data.empty()) {
+        while (req->next.load(butil::memory_order_relaxed) != nullptr &&
+               req->data.empty()) {
             WriteRequest* const saved_req = req;
             need_shutdown = req->need_shutdown_write();
-            req = req->next;
+            req = req->next.load(butil::memory_order_relaxed);
             s->ReturnSuccessfulWriteRequest(saved_req);
             if (need_shutdown) {
                 break;
@@ -1848,45 +1918,46 @@ void* Socket::KeepWrite(void* void_arg) {
         //if (nw <= 0 || req->data.empty()/*note*/) {
         if (nw <= 0) {
             // NOTE: Waiting epollout within timeout is a must to force
-            // KeepWrite to check and setup pending WriteRequests periodically,
-            // which may turn on _overcrowded to stop pending requests from
+            // KeepWrite to check and setup pending WriteRequests periodically
+            // so their bytes contribute to _unwritten_bytes. Subsequent
+            // writes then observe the limit and stop the pending queue from
             // growing infinitely.
-            const timespec duetime =
-                                butil::milliseconds_from_now(WAIT_EPOLLOUT_TIMEOUT_MS);
+            const timespec duetime = butil::milliseconds_from_now(WAIT_EPOLLOUT_TIMEOUT_MS);
             bool pollin = s->_transport->HasOnEdgeTrigger();
             int ret = s->_transport->WaitEpollOut(s->_epollout_butex, pollin, duetime);
             if (ret == 1) {
                 break;
             }
         }
-        if (NULL == cur_tail) {
-            for (cur_tail = req; cur_tail->next != NULL;
-                 cur_tail = cur_tail->next);
+        if (nullptr == cur_tail) {
+            for (cur_tail = req;
+                 cur_tail->next.load(butil::memory_order_relaxed) != nullptr;
+                 cur_tail = cur_tail->next.load(butil::memory_order_relaxed));
         }
         // Return when there's no more WriteRequests and req is completely
         // written.
+        WriteRequest* const old_tail = cur_tail;
         if (s->IsWriteComplete(cur_tail, (req == cur_tail), &cur_tail)) {
             CHECK_EQ(cur_tail, req);
             s->ReturnSuccessfulWriteRequest(req);
-            return NULL;
+            return nullptr;
         }
-    } while (1);
+        first_unprepared = old_tail->next.load(butil::memory_order_relaxed);
+    }
 
     // Error occurred, release all requests until no new requests.
     s->ReleaseAllFailedWriteRequests(req);
-    return NULL;
+    return nullptr;
 }
 
 ssize_t Socket::DoWrite(WriteRequest* req) {
     // Group butil::IOBuf in the list into a batch array.
     butil::IOBuf* data_list[DATA_LIST_MAX];
     size_t ndata = 0;
-    for (WriteRequest* p = req; p != NULL && ndata < DATA_LIST_MAX;
-         p = p->next) {
+    for (WriteRequest* p = req; p != nullptr && ndata < DATA_LIST_MAX;
+         p = p->next.load(butil::memory_order_relaxed)) {
         data_list[ndata++] = &p->data;
         if (p->need_shutdown_write()) {
-            // Write WriteRequest until shutdown write.
-            _is_write_shutdown = true;
             break;
         }
     }
@@ -1942,7 +2013,7 @@ ssize_t Socket::DoWrite(WriteRequest* req) {
 }
 
 int Socket::SSLHandshake(int fd, bool server_mode) {
-    if (_ssl_ctx == NULL) {
+    if (_ssl_ctx == nullptr) {
         if (server_mode) {
             LOG(ERROR) << "Lack SSL configuration to handle SSL request";
             return -1;
@@ -1956,7 +2027,7 @@ int Socket::SSLHandshake(int fd, bool server_mode) {
         SSL_free(_ssl_session);
     }
     _ssl_session = CreateSSLSession(_ssl_ctx->raw_ctx, id(), fd, server_mode);
-    if (_ssl_session == NULL) {
+    if (_ssl_session == nullptr) {
         LOG(ERROR) << "Fail to CreateSSLSession";
         return -1;
     }
@@ -1976,7 +2047,7 @@ int Socket::SSLHandshake(int fd, bool server_mode) {
     // remain ESTABLISHED indefinitely.
     const int handshake_timeout_ms = FLAGS_ssl_handshake_timeout_ms;
     timespec abstime_storage;
-    const timespec* abstime = NULL;
+    const timespec* abstime = nullptr;
     if (handshake_timeout_ms > 0) {
         abstime_storage = butil::milliseconds_from_now(handshake_timeout_ms);
         abstime = &abstime_storage;
@@ -2077,7 +2148,7 @@ int Socket::SSLHandshake(int fd, bool server_mode) {
     }
 }
 
-ssize_t Socket::DoRead(size_t size_hint) {
+ssize_t Socket::DoRead(butil::IOPortal* read_buf, size_t size_hint) {
     if (ssl_state() == SSL_UNKNOWN) {
         int error_code = 0;
         _ssl_state = DetectSSLState(fd(), &error_code);
@@ -2111,7 +2182,7 @@ ssize_t Socket::DoRead(size_t size_hint) {
             errno = ESSL;
             return -1;
         }
-        return _read_buf.append_from_file_descriptor(fd(), size_hint);
+        return read_buf->append_from_file_descriptor(fd(), size_hint);
     }
 
     CHECK_EQ(SSL_CONNECTED, ssl_state());
@@ -2119,7 +2190,7 @@ ssize_t Socket::DoRead(size_t size_hint) {
     ssize_t nr = 0;
     {
         BAIDU_SCOPED_LOCK(_ssl_session_mutex);
-        nr = _read_buf.append_from_SSL_channel(_ssl_session, &ssl_error, size_hint);
+        nr = read_buf->append_from_SSL_channel(_ssl_session, &ssl_error, size_hint);
     }
     switch (ssl_error) {
     case SSL_ERROR_NONE:  // `nr' > 0
@@ -2175,7 +2246,7 @@ int Socket::FightAuthentication(int* auth_error) {
         *auth_error = (int32_t)(flag_error & 0xFFFFFFFFul);
         return EINVAL;
     }
-    if (0 == bthread_id_trylock(_auth_id, NULL)) {
+    if (0 == bthread_id_trylock(_auth_id, nullptr)) {
         // Winner
         return 0;
     } else {
@@ -2203,14 +2274,20 @@ void Socket::SetAuthentication(int error_code) {
     }
 }
 
+bool Socket::IsAuthenticated() const {
+    const uint64_t flag_error =
+        _auth_flag_error.load(butil::memory_order_acquire);
+    return (flag_error & AUTH_FLAG) &&
+        (int32_t)(flag_error & 0xFFFFFFFFul) == 0;
+}
+
 AuthContext* Socket::mutable_auth_context() {
-    if (_auth_context != NULL) {
+    if (_auth_context != nullptr) {
         LOG(FATAL) << "Impossible! This function is supposed to be called "
               "only once when verification succeeds in server side";
-        return NULL;
+        return nullptr;
     }
-    _auth_context = new(std::nothrow) AuthContext();
-    CHECK(_auth_context);
+    _auth_context = new AuthContext();
     return _auth_context;
 }
 
@@ -2222,16 +2299,18 @@ int Socket::OnInputEvent(void* user_data, uint32_t events,
         return -1;
     }
     if (!s->_transport->HasOnEdgeTrigger()) {
-        // Callback can be NULL when receiving error epoll events
+        // Callback can be nullptr when receiving error epoll events
         // (Added into epoll by `WaitConnected')
         return 0;
     }
-    if (s->fd() < 0) {
-#if defined(OS_LINUX)
-        CHECK(!(events & EPOLLIN)) << "epoll_events=" << events;
-#elif defined(OS_MACOSX)
-        CHECK((short)events != EVFILT_READ) << "kqueue filter=" << events;
-#endif
+    if (s->_fd.load(butil::memory_order_acquire) < 0) {
+        // The event is stale: the fd that it was reported on has been closed
+        // by `WaitAndReset` after the event dispatcher fetched the event but
+        // before the event was dispatched to here. `Address` succeeds again
+        // because a successful health check revived the Socket in between.
+        // There's nothing to read from a closed fd, just drop the event. The
+        // new fd (if any) is watched separately and reports its own events.
+        RPC_VLOG << "Ignore stale event on " << *s << ", events=" << events;
         return -1;
     }
 
@@ -2252,7 +2331,7 @@ int Socket::OnInputEvent(void* user_data, uint32_t events,
 
         bthread_attr_t attr = thread_attr;
         attr.keytable_pool = p->_keytable_pool;
-        attr.tag = bthread_self_tag();
+        attr.tag = p->_io_event.bthread_tag();
         // Only event dispatcher thread has flag BTHREAD_GLOBAL_PRIORITY
         attr.flags = attr.flags & (~BTHREAD_GLOBAL_PRIORITY);
         p->_transport->ProcessEvent(attr);
@@ -2284,7 +2363,7 @@ ObjectPtr<T> ShowObject(const T* obj) { return ObjectPtr<T>(obj); }
 
 template <typename T>
 std::ostream& operator<<(std::ostream& os, const ObjectPtr<T>& obj) {
-    if (obj._obj != NULL) {
+    if (obj._obj != nullptr) {
         os << '(' << butil::class_name_str(*obj._obj) << "*)";
     }
     return os << obj._obj;
@@ -2355,13 +2434,15 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
            << "\n}";
     }
     const int fd = ptr->_fd.load(butil::memory_order_relaxed);
+    const int64_t reset_fd_to_now_us = butil::cpuwide_time_us() -
+        ptr->_reset_fd_monotonic_us.load(butil::memory_order_relaxed);
     os << "\nnref=" << NRefOfVRef(vref) - 1
         //                                ^
         // minus the ref of current callsite(calling PrintSocket)
        << "\nnevent=" << ptr->_nevent.load(butil::memory_order_relaxed)
        << "\nfd=" << fd
        << "\ntos=" << ptr->_tos
-       << "\nreset_fd_to_now=" << butil::cpuwide_time_us() - ptr->_reset_fd_real_us << "us"
+       << "\nreset_fd_to_now=" << reset_fd_to_now_us << "us"
        << "\nremote_side=" << ptr->_remote_side
        << "\nlocal_side=" << ptr->_local_side
        << "\non_et_events=" << (void*)ptr->_on_edge_triggered_events
@@ -2369,18 +2450,19 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
        << "\nthis_id=" << ptr->id()
        << "\npreferred_index=" << preferred_index;
     InputMessenger* messenger = dynamic_cast<InputMessenger*>(ptr->user());
-    if (messenger != NULL) {
+    if (messenger != nullptr) {
         os << " (" << messenger->NameOfProtocol(preferred_index) << ')';
     }
     const int64_t cpuwide_now = butil::cpuwide_time_us();
+    InputMessengerProcessor& input_processor = ptr->fd_input_processor();
     os << "\nhc_count=" << ptr->_hc_count
-       << "\navg_input_msg_size=" << ptr->_avg_msg_size
+       << "\navg_input_msg_size=" << input_processor.avg_msg_size()
         // NOTE: We're assuming that butil::IOBuf.size() is thread-safe, it is now
         // however it's not guaranteed.
-       << "\nread_buf=" << ptr->_read_buf.size()
+       << "\nread_buf=" << input_processor.read_buf().size()
        << "\nlast_read_to_now=" << cpuwide_now - ptr->_last_readtime_us << "us"
        << "\nlast_write_to_now=" << cpuwide_now - ptr->_last_writetime_us << "us"
-       << "\novercrowded=" << ptr->_overcrowded;
+       << "\novercrowded=" << ptr->is_overcrowded();
     os << "\nid_wait_list={";
     for (size_t i = 0; i < nidsize; ++i) {
         if (i) {
@@ -2389,17 +2471,20 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
         os << idsizes[i];
     }
     os << '}';
-    Destroyable* const parsing_context = ptr->parsing_context();
-    Describable* parsing_context_desc = dynamic_cast<Describable*>(parsing_context);
-    if (parsing_context_desc) {
-        os << "\nparsing_context=" << butil::class_name_str(*parsing_context) << '{';
-        DescribeOptions opt;
-        opt.verbose = true;
-        IndentingOStream os2(os, 2);
-        parsing_context_desc->Describe(os2, opt);
-        os << '}';
-    } else {
-        os << "\nparsing_context=" << ShowObject(parsing_context);
+    {
+        BAIDU_SCOPED_LOCK(ptr->_parsing_context_mutex);
+        Destroyable* const parsing_context = ptr->parsing_context();
+        Describable* parsing_context_desc = dynamic_cast<Describable*>(parsing_context);
+        if (parsing_context_desc) {
+            os << "\nparsing_context=" << butil::class_name_str(*parsing_context) << '{';
+            DescribeOptions opt;
+            opt.verbose = true;
+            IndentingOStream os2(os, 2);
+            parsing_context_desc->Describe(os2, opt);
+            os << '}';
+        } else {
+            os << "\nparsing_context=" << ShowObject(parsing_context);
+        }
     }
     const SSLState ssl_state = ptr->ssl_state();
     os << "\npipeline_q=" << npipelined
@@ -2439,7 +2524,7 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
         os << "\n}";
     }
 
-    os << "\nis_wirte_shutdown=" << ptr->_is_write_shutdown;
+    os << "\nis_wirte_shutdown=" << ptr->IsWriteShutdown();
 
     {
         int keepalive = 0;
@@ -2558,7 +2643,7 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
     }
 #endif
 
-    os << "\nrdma={\n";
+    os << "\ntransport={\n";
     ptr->_transport->Debug(os);
     os << "}\n";
 
@@ -2571,7 +2656,7 @@ int Socket::CheckHealth() {
     }
     const timespec duetime =
         butil::milliseconds_from_now(_hc_option.health_check_timeout_ms);
-    const int connected_fd = Connect(&duetime, NULL, NULL);
+    const int connected_fd = Connect(&duetime, nullptr, nullptr);
     if (connected_fd >= 0) {
         ::close(connected_fd);
         return 0;
@@ -2585,7 +2670,7 @@ int Socket::AddStream(StreamId stream_id) {
         _stream_mutex.unlock();
         return -1;
     }
-    if (_stream_set == NULL) {
+    if (_stream_set == nullptr) {
         _stream_set = new std::set<StreamId>();
     }
     _stream_set->insert(stream_id);
@@ -2595,7 +2680,7 @@ int Socket::AddStream(StreamId stream_id) {
 
 int Socket::RemoveStream(StreamId stream_id) {
     _stream_mutex.lock();
-    if (_stream_set == NULL) {
+    if (_stream_set == nullptr) {
         _stream_mutex.unlock();
         CHECK(false) << "AddStream was not called";
         return -1;
@@ -2609,7 +2694,7 @@ void Socket::ResetAllStreams(int error_code, const std::string& error_text) {
     DCHECK(Failed());
     std::set<StreamId> saved_stream_set;
     _stream_mutex.lock();
-    if (_stream_set != NULL) {
+    if (_stream_set != nullptr) {
         // Not delete _stream_set because there are likely more streams added
         // after reviving if the Socket is still in use, or it is to be deleted in 
         // BeforeRecycled()
@@ -2742,10 +2827,10 @@ inline void SocketPool::ListSockets(std::vector<SocketId>* out, size_t max_count
 Socket::SharedPart* Socket::GetOrNewSharedPartSlower() {
     // Create _shared_part optimistically.
     SharedPart* shared_part = GetSharedPart();
-    if (shared_part == NULL) {
+    if (shared_part == nullptr) {
         shared_part = new SharedPart(id());
         shared_part->AddRefManually();
-        SharedPart* expected = NULL;
+        SharedPart* expected = nullptr;
         if (!_shared_part.compare_exchange_strong(
                 expected, shared_part, butil::memory_order_acq_rel)) {
             shared_part->RemoveRefManually();
@@ -2766,31 +2851,41 @@ void Socket::ShareStats(Socket* main_socket) {
     }
 }
 
+SocketOptions Socket::GetSubSocketOptions() const {
+    SocketOptions opt;
+    opt.remote_side = remote_side();
+    opt.local_side = _bind_local_side;
+    opt.device_name = _device_name;
+    opt.user = user();
+    opt.on_edge_triggered_events = _on_edge_triggered_events;
+    opt.need_on_edge_trigger = _need_on_edge_trigger;
+    opt.initial_ssl_ctx = _ssl_ctx;
+    opt.keytable_pool = _keytable_pool;
+    opt.app_connect = _app_connect;
+    opt.socket_mode = _socket_mode;
+    opt.keepalive_options = _keepalive_options;
+    opt.tcp_user_timeout_ms = _tcp_user_timeout_ms;
+    opt.bthread_tag = _io_event.bthread_tag();
+    // Sub-sockets do not run health checks or enforce server-side SSL policy.
+    // Leave fd, parsing context, force_ssl and HC options at their defaults.
+    return opt;
+}
+
 int Socket::GetPooledSocket(SocketUniquePtr* pooled_socket) {
-    if (pooled_socket == NULL) {
+    if (pooled_socket == nullptr) {
         LOG(ERROR) << "pooled_socket is NULL";
         return -1;
     }
     SharedPart* main_sp = GetOrNewSharedPart();
-    if (main_sp == NULL) {
+    if (main_sp == nullptr) {
         LOG(ERROR) << "_shared_part is NULL";
         return -1;
     }
     // Create socket_pool optimistically.
     SocketPool* socket_pool = main_sp->socket_pool.load(butil::memory_order_consume);
-    if (socket_pool == NULL) {
-        SocketOptions opt;
-        opt.remote_side = remote_side();
-        opt.local_side = butil::EndPoint(local_side().ip, 0);
-        opt.user = user();
-        opt.on_edge_triggered_events = _on_edge_triggered_events;
-        opt.need_on_edge_trigger = _need_on_edge_trigger;
-        opt.initial_ssl_ctx = _ssl_ctx;
-        opt.keytable_pool = _keytable_pool;
-        opt.app_connect = _app_connect;
-        opt.socket_mode = _socket_mode;
-        socket_pool = new SocketPool(opt);
-        SocketPool* expected = NULL;
+    if (socket_pool == nullptr) {
+        socket_pool = new SocketPool(GetSubSocketOptions());
+        SocketPool* expected = nullptr;
         if (!main_sp->socket_pool.compare_exchange_strong(
                 expected, socket_pool, butil::memory_order_acq_rel)) {
             delete socket_pool;
@@ -2802,7 +2897,7 @@ int Socket::GetPooledSocket(SocketUniquePtr* pooled_socket) {
         return -1;
     }
     (*pooled_socket)->ShareStats(this);
-    CHECK((*pooled_socket)->parsing_context() == NULL)
+    CHECK((*pooled_socket)->parsing_context() == nullptr)
         << "context=" << (*pooled_socket)->parsing_context()
         << " is not NULL when " << *(*pooled_socket) << " is got from"
         " SocketPool, the protocol implementation is buggy";
@@ -2810,20 +2905,20 @@ int Socket::GetPooledSocket(SocketUniquePtr* pooled_socket) {
 }
 
 int Socket::ReturnToPool() {
-    SharedPart* sp = _shared_part.exchange(NULL, butil::memory_order_acquire);
-    if (sp == NULL) {
+    SharedPart* sp = _shared_part.exchange(nullptr, butil::memory_order_acquire);
+    if (sp == nullptr) {
         LOG(ERROR) << "_shared_part is NULL";
         SetFailed(EINVAL, "_shared_part is NULL");
         return -1;
     }
     SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
-    if (pool == NULL) {
+    if (pool == nullptr) {
         LOG(ERROR) << "_shared_part->socket_pool is NULL";
         SetFailed(EINVAL, "_shared_part->socket_pool is NULL");
         sp->RemoveRefManually();
         return -1;
     }
-    CHECK(parsing_context() == NULL)
+    CHECK(parsing_context() == nullptr)
         << "context=" << parsing_context() << " is not released when "
         << *this << " is returned to SocketPool, the protocol "
         "implementation is buggy";
@@ -2843,8 +2938,8 @@ int Socket::ReturnToPool() {
 
 bool Socket::HasSocketPool() const {
     SharedPart* sp = GetSharedPart();
-    if (sp != NULL) {
-        return sp->socket_pool.load(butil::memory_order_consume) != NULL;
+    if (sp != nullptr) {
+        return sp->socket_pool.load(butil::memory_order_consume) != nullptr;
     }
     return false;
 }
@@ -2852,11 +2947,11 @@ bool Socket::HasSocketPool() const {
 void Socket::ListPooledSockets(std::vector<SocketId>* out, size_t max_count) {
     out->clear();
     SharedPart* sp = GetSharedPart();
-    if (sp == NULL) {
+    if (sp == nullptr) {
         return;
     }
     SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
-    if (pool == NULL) {
+    if (pool == nullptr) {
         return;
     }
     pool->ListSockets(out, max_count);
@@ -2864,11 +2959,11 @@ void Socket::ListPooledSockets(std::vector<SocketId>* out, size_t max_count) {
 
 bool Socket::GetPooledSocketStats(int* numfree, int* numinflight) {
     SharedPart* sp = GetSharedPart();
-    if (sp == NULL) {
+    if (sp == nullptr) {
         return false;
     }
     SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
-    if (pool == NULL) {
+    if (pool == nullptr) {
         return false;
     }
     *numfree = pool->_numfree.load(butil::memory_order_relaxed);
@@ -2877,21 +2972,12 @@ bool Socket::GetPooledSocketStats(int* numfree, int* numinflight) {
 }
     
 int Socket::GetShortSocket(SocketUniquePtr* short_socket) {
-    if (short_socket == NULL) {
+    if (short_socket == nullptr) {
         LOG(ERROR) << "short_socket is NULL";
         return -1;
     }
     SocketId id;
-    SocketOptions opt;
-    opt.remote_side = remote_side();
-    opt.local_side = butil::EndPoint(local_side().ip, 0);
-    opt.user = user();
-    opt.on_edge_triggered_events = _on_edge_triggered_events;
-    opt.need_on_edge_trigger = _need_on_edge_trigger;
-    opt.initial_ssl_ctx = _ssl_ctx;
-    opt.keytable_pool = _keytable_pool;
-    opt.app_connect = _app_connect;
-    opt.socket_mode = _socket_mode;
+    SocketOptions opt = GetSubSocketOptions();
     if (get_client_side_messenger()->Create(opt, &id) != 0 ||
         Address(id, short_socket) != 0) {
         return -1;
@@ -2905,7 +2991,7 @@ int Socket::GetAgentSocket(SocketUniquePtr* out, bool (*checkfn)(Socket*)) {
     SocketUniquePtr tmp_sock;
     do {
         if (Address(id, &tmp_sock) == 0) {
-            if (checkfn == NULL || checkfn(tmp_sock.get())) {
+            if (checkfn == nullptr || checkfn(tmp_sock.get())) {
                 out->swap(tmp_sock);
                 return 0;
             }
@@ -2916,7 +3002,7 @@ int Socket::GetAgentSocket(SocketUniquePtr* out, bool (*checkfn)(Socket*)) {
                 LOG(ERROR) << "Fail to get short socket from " << *this;
                 return -1;
             }
-            if (checkfn == NULL || checkfn(tmp_sock.get())) {
+            if (checkfn == nullptr || checkfn(tmp_sock.get())) {
                 break;
             }
             tmp_sock->ReleaseAdditionalReference();
@@ -2945,7 +3031,7 @@ void Socket::GetStat(SocketStat* s) const {
     BAIDU_CASSERT(sizeof(WriteRequest) == 64, sizeof_write_request_is_64);
 
     SharedPart* sp = GetSharedPart();
-    if (sp != NULL && sp->extended_stat != NULL) {
+    if (sp != nullptr && sp->extended_stat != nullptr) {
         *s = *sp->extended_stat;
     } else {
         memset(s, 0, sizeof(*s));
@@ -2959,11 +3045,14 @@ void Socket::AddInputMessages(size_t count) {
     GetOrNewSharedPart()->in_num_messages.fetch_add(count, butil::memory_order_relaxed);
 }
 void Socket::CancelUnwrittenBytes(size_t bytes) {
-    const int64_t before_minus =
-        _unwritten_bytes.fetch_sub(bytes, butil::memory_order_relaxed);
-    if (before_minus < (int64_t)bytes + FLAGS_socket_max_unwritten_bytes) {
-        _overcrowded = false;
-    }
+    _unwritten_bytes.fetch_sub(bytes, butil::memory_order_relaxed);
+}
+
+bool Socket::is_overcrowded() const {
+    const int64_t limit = FLAGS_socket_max_unwritten_bytes;
+    const int64_t unwritten_bytes =
+        _unwritten_bytes.load(butil::memory_order_relaxed);
+    return limit > 0 && unwritten_bytes >= limit;
 }
 void Socket::AddOutputBytes(size_t bytes) {
     GetOrNewSharedPart()->out_size.fetch_add(bytes, butil::memory_order_relaxed);
@@ -2997,7 +3086,7 @@ void Socket::OnProgressiveReadCompleted() {
 }
 
 SocketSSLContext::SocketSSLContext()
-    : raw_ctx(NULL)
+    : raw_ctx(nullptr)
 {}
 
 SocketSSLContext::~SocketSSLContext() {

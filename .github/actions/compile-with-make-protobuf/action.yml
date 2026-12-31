@@ -1,3 +1,6 @@
+name: Compile with a fixed Protobuf version
+description: Build bRPC against the requested Protobuf release
+
 inputs:
   protobuf-version:
     description: version of protobuf
@@ -5,23 +8,42 @@ inputs:
   protobuf-cpp-version:
     description: version of protobuf-cpp
     required: true
-  protobuf-install-dir:
-    description: install directory of protobuf
-    required: true
-  config-brpc-options:
-    description: extra options for config_brpc.sh
+  compiler:
+    description: Compiler for bRPC and Protobuf
     required: true
 runs:
   using: "composite"
   steps:
-  - run: | 
-      wget https://github.com/protocolbuffers/protobuf/releases/download/v${{inputs.protobuf-version}}/protobuf-cpp-${{inputs.protobuf-cpp-version}}.tar.gz
-      tar -xf protobuf-cpp-${{inputs.protobuf-cpp-version}}.tar.gz
-      cd protobuf-${{inputs.protobuf-cpp-version}}
-      ./configure --prefix=${{inputs.protobuf-install-dir}} --with-pic --disable-java --disable-python --disable-other-languages
-      sudo mkdir ${{inputs.protobuf-install-dir}}
-      make -j ${{env.proc_num}} && sudo make install
+  - name: Remove the previous build and its compiler wrappers
     shell: bash
-  - uses: ./.github/actions/compile-with-make
+    run: |
+      git clean -xfd
+      rm -rf "$HOME/.cache/ccache" "$HOME/.cache/ccache-bin"
+  - uses: ./.github/actions/setup-fixed-deps
+    id: deps
     with:
-      options: --headers="${{inputs.protobuf-install-dir}}/include /usr/include" --libs="${{inputs.protobuf-install-dir}} /usr/lib /usr/lib64" ${{inputs.config-brpc-options}}
+      profile: protobuf
+      version: ${{ inputs.protobuf-version }}
+      compiler: ${{ inputs.compiler }}
+      activate: 'false'
+  - uses: ./.github/actions/setup-build-cache
+    env:
+      BRPC_DEPS_KEY: ${{ steps.deps.outputs.key }}
+      PROTOBUF_PREFIX: ${{ steps.deps.outputs.prefix }}
+    with:
+      kind: ccache
+      cache-key: ${{ inputs.compiler }}-make-protobuf-${{ inputs.protobuf-version }}
+  - uses: ./.github/actions/compile-with-make
+    id: build
+    env:
+      BRPC_DEPS_KEY: ${{ steps.deps.outputs.key }}
+      BRPC_DEPS_PREFIX: ${{ steps.deps.outputs.prefix }}
+    with:
+      options: --cc="$CC" --cxx="$CXX" --werror
+      protobuf-cpp-version: ${{ inputs.protobuf-cpp-version }}
+  - name: Show ccache statistics after a failed build
+    if: failure() && steps.build.outcome == 'failure' && env.BRPC_CCACHE_LIMIT != ''
+    continue-on-error: true
+    shell: bash
+    run: ccache --show-stats
+  - uses: ./.github/actions/finish-build-cache

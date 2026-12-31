@@ -30,6 +30,7 @@
 #include "bvar/detail/series.h"
 #include "bvar/window.h"
 #if WITH_BABYLON_COUNTER
+#include <algorithm>                              // std::max std::min
 #include "babylon/concurrent/counter.h"
 #endif // WITH_BABYLON_COUNTER
 
@@ -42,7 +43,7 @@ public:
     SeriesSamplerImpl(O* owner, const Op& op)
         : _owner(owner), _series(op) {}
     void take_sample() override { _series.append(_owner->get_value()); }
-    void describe(std::ostream& os) { _series.describe(os, NULL); }
+    void describe(std::ostream& os) { _series.describe(os, nullptr); }
 
 private:
     O* _owner;
@@ -50,6 +51,42 @@ private:
 };
 
 #if WITH_BABYLON_COUNTER
+// babylon counters constrain their value type with a static_assert inside the
+// class body, which is a hard error rather than a substitution failure. Probing
+// them with std::is_constructible<> hence breaks the build for the types they
+// reject, instead of falling back to the generic implementation. Mirror the
+// constraint here (see babylon/concurrent/counter.h) so that a rejected type is
+// never used to instantiate a babylon counter.
+// NOTE: the constraint has to be checked in two steps rather than in a single
+// expression, because sizeof() can not be applied to void or to an incomplete
+// type, and `&&' does not help: short-circuiting is about evaluation, an
+// ill-formed sizeof() is still an error.
+template <typename T, bool = std::is_integral<T>::value ||
+                             std::is_floating_point<T>::value>
+struct IsBabylonCounterSupported : std::false_type {};
+
+template <typename T>
+struct IsBabylonCounterSupported<T, true>
+    : butil::integral_constant<bool, sizeof(T) <= 8> {};
+
+// `void` if the babylon counter supports T, a substitution failure otherwise.
+// Selects the babylon-backed partial specializations of Adder/Maxer/Miner below.
+// NOTE: resolving to the *type* is a MUST. std::enable_if<cond> itself is a type
+// no matter what `cond` is, and Adder<T> means Adder<T, void>, so specializing on
+// std::enable_if<cond> instead of std::enable_if_t<cond> silently never matches.
+template <typename T>
+using EnableIfBabylonCounter =
+    std::enable_if_t<IsBabylonCounterSupported<T>::value>;
+
+// babylon::GenericsConcurrentMaxer initializes its aggregation value with
+// numeric_limits<T>::min(). For floating-point types this is the smallest
+// positive normalized value, so an aggregation containing only negative values
+// is treated as empty. Keep floating-point Maxer instances on the generic
+// implementation until babylon fixes its aggregation identity.
+template <typename T>
+using EnableIfBabylonMaxerCounter = std::enable_if_t<
+    IsBabylonCounterSupported<T>::value && std::is_integral<T>::value>;
+
 template<typename T, typename Counter, typename Op, typename InvOp>
 class BabylonVariable: public Variable {
 public:
@@ -58,22 +95,22 @@ public:
 
     BabylonVariable() = default;
 
-    template<typename U = T, typename std::enable_if<
-        !std::is_constructible<Counter, U>::value, bool>::type = false>
+    template<typename U = T, std::enable_if_t<
+        !std::is_constructible<Counter, U>::value, bool> = false>
     BabylonVariable(U) {}
     // For Maxer.
-    template<typename U = T, typename std::enable_if<
-        std::is_constructible<Counter, U>::value, bool>::type = false>
+    template<typename U = T, std::enable_if_t<
+        std::is_constructible<Counter, U>::value, bool> = false>
     BabylonVariable(U default_value) : _counter(default_value) {}
 
     DISALLOW_COPY_AND_MOVE(BabylonVariable);
 
     ~BabylonVariable() override {
         hide();
-        if (NULL != _sampler) {
+        if (nullptr != _sampler) {
             _sampler->destroy();
         }
-        if (NULL != _series_sampler) {
+        if (nullptr != _series_sampler) {
             _series_sampler->destroy();
         }
     }
@@ -84,25 +121,30 @@ public:
     }
 
     sampler_type* get_sampler() {
-        if (NULL == _sampler) {
+        if (nullptr == _sampler) {
             _sampler = new sampler_type(this);
+            _sampler->set_debug_name(name());
             _sampler->schedule();
         }
         return _sampler;
     }
 
     T get_value() const {
+        CHECK(!(butil::is_same<InvOp, VoidOp>::value) || nullptr == _sampler)
+            << "You should not call Reducer<" << butil::class_name_str<T>()
+            << ", " << butil::class_name_str<Op>() << ">::get_value() when a"
+            << " Window<> is used because the operator does not have inverse.";
         return _counter.value();
     }
 
     T reset() {
-        if (BAIDU_UNLIKELY((!butil::is_same<VoidOp, InvOp>::value))) {
-            CHECK(false) << "You should not call Reducer<" << butil::class_name_str<T>()
-                         << ", " << butil::class_name_str<Op>() << ">::get_value() when a"
-                         << " Window<> is used because the operator does not have inverse.";
-            return get_value();
-        }
-
+        // Unlike AgentCombiner::reset_all_agents(), reading and clearing the babylon
+        // counter are two separate steps, so values added in between are lost. This
+        // affects both explicit reset() by users and periodic sampling by the sampler
+        // thread (e.g. Window/series sampling), where concurrent additions around each
+        // reset may be dropped. This is an accepted trade-off for the babylon backend:
+        // in statistics/monitoring scenarios such minor loss does not change the overall
+        // trend, so slightly inaccurate samples are acceptable.
         T result = _counter.value();
         _counter.reset();
         return result;
@@ -122,7 +164,7 @@ public:
     }
 
     int describe_series(std::ostream& os, const SeriesOptions& options) const override {
-        if (NULL == _series_sampler) {
+        if (nullptr == _series_sampler) {
             return 1;
         }
         if (!options.test_only) {
@@ -136,7 +178,13 @@ protected:
                     const butil::StringPiece& name,
                     DisplayFilter display_filter) override {
         const int rc = Variable::expose_impl(prefix, name, display_filter);
-        if (rc == 0 && NULL == _series_sampler &&
+        if (rc != 0) {
+            return rc;
+        }
+        if (nullptr != _sampler) {
+            _sampler->set_debug_name(this->name());
+        }
+        if (nullptr == _series_sampler &&
             !butil::is_same<InvOp, VoidOp>::value &&
             !butil::is_same<T, std::string>::value &&
             FLAGS_save_series) {
@@ -148,8 +196,8 @@ protected:
 
 private:
     Counter _counter;
-    sampler_type* _sampler{NULL};
-    series_sampler_type* _series_sampler{NULL};
+    sampler_type* _sampler{nullptr};
+    series_sampler_type* _series_sampler{nullptr};
     Op _op;
     InvOp _inv_op;
 };
@@ -202,18 +250,19 @@ public:
     explicit Reducer(typename butil::add_cr_non_integral<T>::type identity = T(),
                      const Op& op = Op(), const InvOp& inv_op = InvOp())
         : _combiner(std::make_shared<combiner_type>(identity, identity, op))
-        , _sampler(NULL) , _series_sampler(NULL) , _inv_op(inv_op) {}
+        , _agent_id(_combiner->agent_id()) , _sampler(nullptr)
+        , _series_sampler(nullptr) , _inv_op(inv_op) {}
 
     ~Reducer() override {
         // Calling hide() manually is a MUST required by Variable.
         hide();
         if (_sampler) {
             _sampler->destroy();
-            _sampler = NULL;
+            _sampler = nullptr;
         }
         if (_series_sampler) {
             _series_sampler->destroy();
-            _series_sampler = NULL;
+            _series_sampler = nullptr;
         }
     }
 
@@ -225,7 +274,7 @@ public:
     // Notice that this function walks through threads that ever add values
     // into this reducer. You should avoid calling it frequently.
     T get_value() const {
-        CHECK(!(butil::is_same<InvOp, detail::VoidOp>::value) || _sampler == NULL)
+        CHECK(!(butil::is_same<InvOp, detail::VoidOp>::value) || _sampler == nullptr)
             << "You should not call Reducer<" << butil::class_name_str<T>()
             << ", " << butil::class_name_str<Op>() << ">::get_value() when a"
             << " Window<> is used because the operator does not have inverse.";
@@ -255,17 +304,23 @@ public:
     // Get instance of Op.
     const Op& op() const { return _combiner->op(); }
     const InvOp& inv_op() const { return _inv_op; }
+
+    // Expose the shared data carrier, so that ReducerSampler holds it instead
+    // of `this'. Sampling then keeps reading valid memory even if this Reducer
+    // is destructed before the sampler is recycled by the sampling thread.
+    shared_combiner_type share_combiner() const { return _combiner; }
     
     sampler_type* get_sampler() {
-        if (NULL == _sampler) {
+        if (nullptr == _sampler) {
             _sampler = new sampler_type(this);
+            _sampler->set_debug_name(name());
             _sampler->schedule();
         }
         return _sampler;
     }
 
     int describe_series(std::ostream& os, const SeriesOptions& options) const override {
-        if (_series_sampler == NULL) {
+        if (_series_sampler == nullptr) {
             return 1;
         }
         if (!options.test_only) {
@@ -276,11 +331,16 @@ public:
     
 protected:
     int expose_impl(const butil::StringPiece& prefix,
-                    const butil::StringPiece& name,
+                    const butil::StringPiece& n,
                     DisplayFilter display_filter) override {
-        const int rc = Variable::expose_impl(prefix, name, display_filter);
-        if (rc == 0 &&
-            _series_sampler == NULL &&
+        const int rc = Variable::expose_impl(prefix, n, display_filter);
+        if (rc != 0) {
+            return rc;
+        }
+        if (_sampler != nullptr) {
+            _sampler->set_debug_name(name());
+        }
+        if (_series_sampler == nullptr &&
             !butil::is_same<InvOp, detail::VoidOp>::value &&
             !butil::is_same<T, std::string>::value &&
             FLAGS_save_series) {
@@ -292,6 +352,8 @@ protected:
 
 private:
     shared_combiner_type _combiner;
+    // `_combiner` keeps this ID allocated for the lifetime of the reducer.
+    const detail::AgentId _agent_id;
     sampler_type* _sampler;
     SeriesSampler* _series_sampler;
     InvOp _inv_op;
@@ -301,8 +363,11 @@ template <typename T, typename Op, typename InvOp>
 inline Reducer<T, Op, InvOp>& Reducer<T, Op, InvOp>::operator<<(
     typename butil::add_cr_non_integral<T>::type value) {
     // It's wait-free for most time
-    agent_type* agent = _combiner->get_or_create_tls_agent();
-    if (__builtin_expect(!agent, 0)) {
+    agent_type* agent = combiner_type::get_bound_tls_agent(_agent_id);
+    if (BAIDU_UNLIKELY(agent == nullptr)) {
+        agent = _combiner->get_or_create_tls_agent();
+    }
+    if (BAIDU_UNLIKELY(agent == nullptr)) {
         LOG(FATAL) << "Fail to create agent";
         return *this;
     }
@@ -352,15 +417,13 @@ public:
 #if WITH_BABYLON_COUNTER
 // Numerical types supported by babylon counter.
 template <typename T>
-class Adder<T, std::enable_if<std::is_constructible<babylon::GenericsConcurrentAdder<T>>::value>>
+class Adder<T, detail::EnableIfBabylonCounter<T>>
     : public detail::BabylonVariable<T, babylon::GenericsConcurrentAdder<T>,
                                      detail::AddTo<T>, detail::MinusFrom<T>> {
 public:
     typedef  T value_type;
-private:
     typedef detail::BabylonVariable<T, babylon::GenericsConcurrentAdder<T>,
                                     detail::AddTo<value_type>, detail::MinusFrom<value_type>> Base;
-public:
     typedef detail::AddTo<value_type> Op;
     typedef detail::MinusFrom<value_type> InvOp;
     typedef typename Base::sampler_type sampler_type;
@@ -394,13 +457,13 @@ public:
     typedef T value_type;
     typedef typename Base::sampler_type sampler_type;
 
-    Maxer() : Base(std::numeric_limits<T>::min()) {}
+    Maxer() : Base(std::numeric_limits<T>::lowest()) {}
     Maxer(const butil::StringPiece& name)
-        : Base(std::numeric_limits<T>::min()) {
+        : Base(std::numeric_limits<T>::lowest()) {
         this->expose(name);
     }
     Maxer(const butil::StringPiece& prefix, const butil::StringPiece& name)
-        : Base(std::numeric_limits<T>::min()) {
+        : Base(std::numeric_limits<T>::lowest()) {
         this->expose_as(prefix, name);
     }
     ~Maxer() override { Variable::hide(); }
@@ -431,28 +494,26 @@ public:
     ConcurrentMaxer(T default_value) : _default_value(default_value) {}
 
     T value() const {
-        T result;
-        if (!Base::value(result)) {
-            return _default_value;
-        }
+        // Base::value() leaves `result' untouched if nothing was counted.
+        T result = _default_value;
+        Base::value(result);
         return std::max(result, _default_value);
     }
 private:
-    T _default_value{0};
+    T _default_value{std::numeric_limits<T>::lowest()};
 };
 } // namespace detail
 
-// Numerical types supported by babylon counter.
+// Integral types supported by babylon counter. Floating-point Maxer uses the
+// generic implementation because babylon's aggregation identity is incorrect.
 template <typename T>
-class Maxer<T, std::enable_if<std::is_constructible<detail::ConcurrentMaxer<T>>::value>>
+class Maxer<T, detail::EnableIfBabylonMaxerCounter<T>>
     : public detail::BabylonVariable<T, detail::ConcurrentMaxer<T>,
                                      detail::MaxTo<T>, detail::VoidOp> {
 public:
     typedef T value_type;
-private:
     typedef detail::BabylonVariable<T, detail::ConcurrentMaxer<T>,
                                     detail::MaxTo<value_type>, detail::VoidOp> Base;
-public:
     typedef detail::MaxTo<value_type> Op;
     typedef detail::VoidOp InvOp;
     typedef typename Base::sampler_type sampler_type;
@@ -509,17 +570,35 @@ public:
 };
 
 #if WITH_BABYLON_COUNTER
+namespace detail {
+// The min counterpart of ConcurrentMaxer, see there for why the default value is
+// needed.
+template <typename T>
+class ConcurrentMiner : public babylon::GenericsConcurrentMiner<T> {
+    typedef babylon::GenericsConcurrentMiner<T> Base;
+public:
+    ConcurrentMiner() = default;
+    explicit ConcurrentMiner(T default_value) : _default_value(default_value) {}
+
+    T value() const {
+        T result = _default_value;
+        Base::value(result);
+        return std::min(result, _default_value);
+    }
+private:
+    T _default_value{std::numeric_limits<T>::max()};
+};
+} // namespace detail
+
 // Numerical types supported by babylon counter.
 template <typename T>
-class Miner<T, std::enable_if<std::is_constructible<babylon::GenericsConcurrentMiner<T>>::value>>
-    : public detail::BabylonVariable<T, babylon::GenericsConcurrentMiner<T>,
+class Miner<T, detail::EnableIfBabylonCounter<T>>
+    : public detail::BabylonVariable<T, detail::ConcurrentMiner<T>,
                                      detail::MinTo<T>, detail::VoidOp> {
 public:
     typedef T value_type;
-private:
-    typedef detail::BabylonVariable<value_type, babylon::GenericsConcurrentMiner<T>,
+    typedef detail::BabylonVariable<value_type, detail::ConcurrentMiner<T>,
                                     detail::MinTo<value_type>, detail::VoidOp> Base;
-public:
     typedef detail::MinTo<value_type> Op;
     typedef detail::VoidOp InvOp;
     typedef typename Base::sampler_type sampler_type;

@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <algorithm>
 #include <google/protobuf/descriptor.h>
 #include "butil/sys_byteorder.h"
 #include "butil/logging.h"
@@ -147,13 +148,13 @@ void AMFField::SlowerClear() {
         break;
     case AMF_MARKER_STRICT_ARRAY:
         delete _arr;
-        _arr = NULL;
+        _arr = nullptr;
         break;
     case AMF_MARKER_STRING:
     case AMF_MARKER_LONG_STRING:
         if (!_is_shortstr) {
             free(_str);
-            _str = NULL;
+            _str = nullptr;
         }
         _strsize = 0;
         _is_shortstr = false;
@@ -161,7 +162,7 @@ void AMFField::SlowerClear() {
     case AMF_MARKER_OBJECT:
     case AMF_MARKER_ECMA_ARRAY:
         delete _obj;
-        _obj = NULL;
+        _obj = nullptr;
         break;
     }
     _type = AMF_MARKER_UNDEFINED;
@@ -173,7 +174,7 @@ const AMFField* AMFObject::Find(const char* name) const {
     if (it != _fields.end()) {
         return &it->second;
     }
-    return NULL;
+    return nullptr;
 }
 
 void AMFField::SetString(const butil::StringPiece& str) {
@@ -286,6 +287,31 @@ AMFArray* AMFObject::MutableArray(const std::string& name) {
     return _fields[name].MutableArray();
 }
 
+// Read `len' bytes of string data in bounded chunks. The declared length
+// comes from the (untrusted) stream and may be much larger than the data
+// actually present, so growing the output as bytes arrive keeps a tiny
+// truncated message from forcing an allocation of up to
+// FLAGS_amf_max_string_size bytes before the availability check.
+static const size_t AMF_STRING_READ_CHUNK_SIZE = 64 * 1024;
+
+static bool ReadAMFStringData(std::string* str, AMFInputStream* stream,
+                              uint32_t len) {
+    str->clear();
+    size_t nread = 0;
+    while (nread < len) {
+        const size_t to_read =
+            std::min((size_t)len - nread, AMF_STRING_READ_CHUNK_SIZE);
+        str->resize(nread + to_read);
+        if (stream->cutn(&(*str)[nread], to_read) != to_read) {
+            str->clear();
+            LOG(ERROR) << "stream is not long enough";
+            return false;
+        }
+        nread += to_read;
+    }
+    return true;
+}
+
 static bool ReadAMFShortStringBody(std::string* str, AMFInputStream* stream) {
     uint16_t len = 0;
     if (stream->cut_u16(&len) != 2u) {
@@ -295,13 +321,7 @@ static bool ReadAMFShortStringBody(std::string* str, AMFInputStream* stream) {
     if (!CheckAMFStringSize(len)) {
         return false;
     }
-    str->resize(len);
-    if (len != 0 && stream->cutn(&(*str)[0], len) != len) {
-        str->clear();
-        LOG(ERROR) << "stream is not long enough";
-        return false;
-    }
-    return true;
+    return ReadAMFStringData(str, stream, len);
 }
 
 static bool ReadAMFLongStringBody(std::string* str, AMFInputStream* stream) {
@@ -313,13 +333,7 @@ static bool ReadAMFLongStringBody(std::string* str, AMFInputStream* stream) {
     if (!CheckAMFStringSize(len)) {
         return false;
     }
-    str->resize(len);
-    if (len != 0 && stream->cutn(&(*str)[0], len) != len) {
-        str->clear();
-        LOG(ERROR) << "stream is not long enough";
-        return false;
-    }
-    return true;
+    return ReadAMFStringData(str, stream, len);
 }
 
 bool ReadAMFString(std::string* str, AMFInputStream* stream) {
@@ -378,6 +392,12 @@ bool ReadAMFUint32(uint32_t* val, AMFInputStream* stream) {
     if (!ReadAMFNumber(&d, stream)) {
         return false;
     }
+    // The number comes from the peer and may be NaN or out of [0, UINT32_MAX],
+    // for which the conversion below is undefined. The check is false for NaN.
+    if (!(d >= 0.0 && d <= 4294967295.0)) {
+        LOG(ERROR) << "Invalid AMF number=" << d << " for uint32";
+        return false;
+    }
     *val = (uint32_t)d;
     return true;
 }
@@ -433,7 +453,7 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
     if (!CheckAMFDepth(depth)) {
         return false;
     }
-    const google::protobuf::Reflection* reflection = NULL;
+    const google::protobuf::Reflection* reflection = nullptr;
     if (field) {
         reflection = message->GetReflection();
     }
@@ -442,7 +462,7 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         LOG(ERROR) << "stream is not long enough";
         return false;
     }
-    switch ((AMFMarker)marker) {
+    switch (marker) {
     case AMF_MARKER_NUMBER: {
         uint64_t val = 0;
         if (stream->cut_u64(&val) != 8u) {
@@ -491,20 +511,20 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         std::string class_name;
         if (!ReadAMFShortStringBody(&class_name, stream)) {
             LOG(ERROR) << "Fail to read class_name";
+            return false;
         }
     }
     // fall through
     case AMF_MARKER_OBJECT: {
-        if (field) {
-            if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
-                LOG(WARNING) << "Can't set object to " << field->full_name();
-            } else {
-                google::protobuf::Message* m = reflection->MutableMessage(message, field);
-                if (!ReadAMFObjectBody(m, stream, depth + 1)) {
-                    return false;
-                }
+        if (field && field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
+            google::protobuf::Message* m = reflection->MutableMessage(message, field);
+            if (!ReadAMFObjectBody(m, stream, depth + 1)) {
+                return false;
             }
         } else {
+            if (field) {
+                LOG(WARNING) << "Can't set object to " << field->full_name();
+            }
             if (!SkipAMFObjectBody(stream, depth + 1)) {
                 return false;
             }
@@ -526,7 +546,7 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         LOG(ERROR) << marker2str(marker) << " is not supported yet";
         return false;
     case AMF_MARKER_OBJECT_END:
-        CHECK(false) << "object-end shouldn't be present here";
+        LOG(ERROR) << "Unexpected object-end marker in a value position";
         return false;
     case AMF_MARKER_LONG_STRING: {
         std::string val;
@@ -543,6 +563,9 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
             }
         }
     } break;
+    default:
+        LOG(ERROR) << "Unknown marker=" << (int)marker;
+        return false;
     } // switch
     return true;
 }
@@ -563,14 +586,14 @@ static bool ReadAMFObjectBody(google::protobuf::Message* message,
                 return false;
             }
             if ((AMFMarker)marker != AMF_MARKER_OBJECT_END) {
-                LOG(ERROR) << "marker=" << marker
+                LOG(ERROR) << "marker=" << (int)marker
                            << " after empty name is not object end";
                 return false;
             }
             break;
         }
         const google::protobuf::FieldDescriptor* field = desc->FindFieldByName(name);
-        RPC_VLOG_IF(field == NULL) << "Unknown field=" << desc->full_name()
+        RPC_VLOG_IF(field == nullptr) << "Unknown field=" << desc->full_name()
                                    << "." << name;
         if (!ReadAMFObjectField(stream, message, field, depth)) {
             return false;
@@ -592,13 +615,13 @@ static bool SkipAMFObjectBody(AMFInputStream* stream, int depth) {
                 return false;
             }
             if ((AMFMarker)marker != AMF_MARKER_OBJECT_END) {
-                LOG(ERROR) << "marker=" << marker
+                LOG(ERROR) << "marker=" << (int)marker
                            << " after empty name is not object end";
                 return false;
             }
             break;
         }
-        if (!ReadAMFObjectField(stream, NULL, NULL, depth)) {
+        if (!ReadAMFObjectField(stream, nullptr, nullptr, depth)) {
             return false;
         }
     }
@@ -627,7 +650,7 @@ static bool ReadAMFEcmaArrayBody(google::protobuf::Message* message,
             return false;
         }
         const google::protobuf::FieldDescriptor* field = desc->FindFieldByName(name);
-        RPC_VLOG_IF(field == NULL) << "Unknown field=" << desc->full_name()
+        RPC_VLOG_IF(field == nullptr) << "Unknown field=" << desc->full_name()
                                    << "." << name;
         if (!ReadAMFObjectField(stream, message, field, depth)) {
             return false;
@@ -651,7 +674,7 @@ bool ReadAMFObject(google::protobuf::Message* msg, AMFInputStream* stream) {
             return false;
         }
     } else if ((AMFMarker)marker != AMF_MARKER_NULL) {
-        // Notice that NULL is treated as an object w/o any fields.
+        // Notice that nullptr is treated as an object w/o any fields.
         LOG(ERROR) << "Expected object/null, actually " << marker2str(marker);
         return false;
     }
@@ -681,7 +704,7 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         LOG(ERROR) << "stream is not long enough";
         return false;
     }
-    switch ((AMFMarker)marker) {
+    switch (marker) {
     case AMF_MARKER_NUMBER: {
         uint64_t val = 0;
         if (stream->cut_u64(&val) != 8u) {
@@ -710,6 +733,7 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         std::string class_name;
         if (!ReadAMFShortStringBody(&class_name, stream)) {
             LOG(ERROR) << "Fail to read class_name";
+            return false;
         }
     }
     // fall through
@@ -746,8 +770,8 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         LOG(ERROR) << marker2str(marker) << " is not supported yet";
         return false;
     case AMF_MARKER_OBJECT_END:
-        CHECK(false) << "object-end shouldn't be present here";
-        break;
+        LOG(ERROR) << "Unexpected object-end marker in a value position";
+        return false;
     case AMF_MARKER_LONG_STRING: {
         std::string val;
         if (!ReadAMFLongStringBody(&val, stream)) {
@@ -756,6 +780,9 @@ static bool ReadAMFObjectField(AMFInputStream* stream,
         }
         obj->SetString(name, val);
     } break;
+    default:
+        LOG(ERROR) << "Unknown marker=" << (int)marker;
+        return false;
     } // switch
     return true;
 }
@@ -773,7 +800,7 @@ static bool ReadAMFObjectBody(AMFObject* obj, AMFInputStream* stream, int depth)
                 return false;
             }
             if ((AMFMarker)marker != AMF_MARKER_OBJECT_END) {
-                LOG(ERROR) << "marker=" << marker
+                LOG(ERROR) << "marker=" << (int)marker
                            << " after empty name is not object end";
                 return false;
             }
@@ -826,7 +853,7 @@ bool ReadAMFObject(AMFObject* obj, AMFInputStream* stream) {
             return false;
         }
     } else if ((AMFMarker)marker != AMF_MARKER_NULL) {
-        // NOTE: NULL is treated as an object w/o any fields.
+        // NOTE: nullptr is treated as an object w/o any fields.
         LOG(ERROR) << "Expected object/null, actually " << marker2str(marker);
         return false;
     }
@@ -842,7 +869,7 @@ static bool ReadAMFArrayItem(AMFInputStream* stream, AMFArray* arr, int depth) {
         LOG(ERROR) << "stream is not long enough";
         return false;
     }
-    switch ((AMFMarker)marker) {
+    switch (marker) {
     case AMF_MARKER_NUMBER: {
         uint64_t val = 0;
         if (stream->cut_u64(&val) != 8u) {
@@ -871,6 +898,7 @@ static bool ReadAMFArrayItem(AMFInputStream* stream, AMFArray* arr, int depth) {
         std::string class_name;
         if (!ReadAMFShortStringBody(&class_name, stream)) {
             LOG(ERROR) << "Fail to read class_name";
+            return false;
         }
     }
     // fall through
@@ -907,8 +935,8 @@ static bool ReadAMFArrayItem(AMFInputStream* stream, AMFArray* arr, int depth) {
         LOG(ERROR) << marker2str(marker) << " is not supported yet";
         return false;
     case AMF_MARKER_OBJECT_END:
-        CHECK(false) << "object-end shouldn't be present here";
-        break;
+        LOG(ERROR) << "Unexpected object-end marker in a value position";
+        return false;
     case AMF_MARKER_LONG_STRING: {
         std::string val;
         if (!ReadAMFLongStringBody(&val, stream)) {
@@ -917,6 +945,9 @@ static bool ReadAMFArrayItem(AMFInputStream* stream, AMFArray* arr, int depth) {
         }
         arr->AddString(val);
     } break;
+    default:
+        LOG(ERROR) << "Unknown marker=" << (int)marker;
+        return false;
     } // switch
     return true;
 }
@@ -952,7 +983,7 @@ bool ReadAMFArray(AMFArray* arr, AMFInputStream* stream) {
             return false;
         }
     } else if ((AMFMarker)marker != AMF_MARKER_NULL) {
-        // NOTE: NULL is treated as an array w/o any items.
+        // NOTE: nullptr is treated as an array w/o any items.
         LOG(ERROR) << "Expected array/null, actually " << marker2str(marker);
         return false;
     }

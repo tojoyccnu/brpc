@@ -5,10 +5,16 @@ on:
     branches: [ master ]
     paths-ignore:
       - '**.md'
+      - 'docs/**'
+      - '.asf.yaml'
+      - 'NOTICE'
   pull_request:
     branches: [ master ]
     paths-ignore:
       - '**.md'
+      - 'docs/**'
+      - '.asf.yaml'
+      - 'NOTICE'
 
 env:
   proc_num: $(sysctl -n hw.logicalcpu)
@@ -22,13 +28,31 @@ jobs:
     runs-on: macos-latest # https://github.com/actions/runner-images
 
     steps:
-    - uses: actions/checkout@v2
-    
+    - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
+
     - name: install dependences
+      if: steps.filter.outputs.should-run == 'true'
       run: |
-           brew install openssl gnu-getopt coreutils gflags leveldb protobuf@21
+        brew install ccache openssl gnu-getopt coreutils gflags leveldb
+        # Homebrew disabled protobuf@21 on 2026-01-08 and removes disabled formulae one year
+        # after that date. Install it from a local tap holding homebrew-formula/protobuf@21.rb,
+        # the homebrew-core formula pinned to a commit and without its deprecate!/disable! lines.
+        brew tap-new --no-git local/pins
+        cp homebrew-formula/protobuf@21.rb "$(brew --repository local/pins)/Formula/"
+        brew install local/pins/protobuf@21
+        echo "PROTOC=$(brew --prefix protobuf@21)/bin/protoc" >> "$GITHUB_ENV"
+
+    - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
+      with:
+        kind: ccache
 
     - name: compile with make
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         GETOPT_PATH=$(brew --prefix gnu-getopt)/bin
         export PATH=$GETOPT_PATH:$PATH
@@ -36,22 +60,44 @@ jobs:
         make -j ${{env.proc_num}} && make clean
 
     - name: compile with cmake
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         echo "CMAKE_PREFIX_PATH=$(brew --prefix protobuf@21)"
-        mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_PREFIX_PATH=$(brew --prefix protobuf@21) ..
-        make -j ${{env.proc_num}} && make clean
+        mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DWITH_UBRING=ON -DCMAKE_PREFIX_PATH="$(brew --prefix protobuf@21)" ..
+        make -j ${{env.proc_num}}
+        cmake --build . --target cmake_link_checks -j ${{env.proc_num}}
+        make clean
+
+    - uses: ./.github/actions/finish-build-cache
+      if: always() && steps.filter.outputs.should-run == 'true'
 
   compile-with-make-cmake-protobuf29:
     runs-on: macos-latest # https://github.com/actions/runner-images
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - id: filter
+        run: python3 .github/scripts/ci_path_filter.py
 
       - name: install dependences
+        if: steps.filter.outputs.should-run == 'true'
         run: |
-          brew install openssl gnu-getopt coreutils gflags leveldb protobuf@29
+          brew install ccache openssl gnu-getopt coreutils gflags leveldb protobuf@29
+          echo "PROTOC=$(brew --prefix protobuf@29)/bin/protoc" >> "$GITHUB_ENV"
+
+      - name: Verify ccache policy
+        if: steps.filter.outputs.should-run == 'true'
+        run: python3 -B .github/scripts/test_ccache_control.py
+
+      - uses: ./.github/actions/setup-build-cache
+        if: steps.filter.outputs.should-run == 'true'
+        with:
+          kind: ccache
 
       - name: compile with make
+        if: steps.filter.outputs.should-run == 'true'
         run: |
           GETOPT_PATH=$(brew --prefix gnu-getopt)/bin
           export PATH=$GETOPT_PATH:$PATH
@@ -59,12 +105,29 @@ jobs:
           make -j ${{env.proc_num}} && make clean
 
       - name: compile with cmake
+        if: steps.filter.outputs.should-run == 'true'
         run: |
-          mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_PREFIX_PATH=$(brew --prefix protobuf@29) ..
-          make -j ${{env.proc_num}} && make clean
+          mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DWITH_UBRING=ON -DCMAKE_PREFIX_PATH="$(brew --prefix protobuf@29)" ..
+          make -j ${{env.proc_num}}
+          cmake --build . --target cmake_link_checks -j ${{env.proc_num}}
+          make clean
+
+      - uses: ./.github/actions/finish-build-cache
+        if: always() && steps.filter.outputs.should-run == 'true'
 
   compile-with-bazel:
     runs-on: macos-latest # https://github.com/actions/runner-images
     steps:
-      - uses: actions/checkout@v2
-      - run: bazel build --verbose_failures -- //:brpc -//example/...
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - id: filter
+        run: python3 .github/scripts/ci_path_filter.py
+      - uses: ./.github/actions/setup-build-cache
+        if: steps.filter.outputs.should-run == 'true'
+        with:
+          kind: bazel
+          cache-mode: read
+          profile: macos
+      - run: .github/scripts/bazel_ci.sh
+        if: steps.filter.outputs.should-run == 'true'

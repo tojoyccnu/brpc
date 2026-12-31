@@ -22,6 +22,9 @@
 #include "brpc/socket.h"                             // SocketUser
 #include "brpc/load_balancer.h"                      // LoadBalancer
 #include "brpc/details/controller_private_accessor.h"        // RPCSender
+#include "brpc/errno.pb.h"                           // ERESPONSE
+#include "brpc/nonreflectable_message.h"
+#include "butil/memory/scope_guard.h"
 #include "brpc/selective_channel.h"
 #include "brpc/global.h"
 
@@ -104,7 +107,7 @@ class SubDone;
 class Sender;
 
 struct Resource {
-    Resource() : response(NULL), sub_done(NULL) {}
+    Resource() : response(nullptr), sub_done(nullptr) {}
         
     google::protobuf::Message* response;
     SubDone* sub_done;
@@ -140,6 +143,9 @@ public:
     ~Sender() { Clear(); }
     int IssueRPC(int64_t start_realtime_us);
     Resource PopFree();
+    // Called with the main call-id lock held. On false, the lock has been
+    // released or cleanup completed; the caller must return immediately
+    // without accessing the Sender, SubDone, or main Controller.
     bool PushFree(const Resource& r);
     const Controller* SubController(int index) const;
     void Run();
@@ -177,29 +183,36 @@ int ChannelBalancer::Init(const char* lb_name) {
 int ChannelBalancer::AddChannel(ChannelBase* sub_channel,
                                 const SelectiveChannel::SubChannelOptions& subopt,
                                 SelectiveChannel::ChannelHandle* handle) {
-    if (NULL == sub_channel) {
+    if (nullptr == sub_channel) {
         LOG(ERROR) << "Parameter[sub_channel] is NULL";
         return -1;
     }
     BAIDU_SCOPED_LOCK(_mutex);
     if (_chan_map.find(sub_channel) != _chan_map.end()) {
+        // Duplicate: no new registration is created. Ownership is decided by
+        // the first successful registration, so ignore this call's ownership,
+        // don't delete (still referenced by the live registration) and don't
+        // reassign (a failing call should have no side effect).
         LOG(ERROR) << "Duplicated sub_channel=" << sub_channel;
         return -1;
     }
-    SubChannel* sub_chan = new (std::nothrow) SubChannel;
-    if (sub_chan == NULL) {
-        LOG(FATAL) << "Fail to to new SubChannel";
-        return -1;
-    }
+    SubChannel* sub_chan = new SubChannel;
     sub_chan->chan = sub_channel;
     sub_chan->ownership = subopt.ownership;
+    // The socket is deliberately left user-detached during Create so that
+    // any early failure path never triggers BeforeRecycle. This scope guard
+    // centralises the matching cleanup for those paths. It is dismissed
+    // right after set_user below, where ownership fully transfers to the
+    // socket and subsequent failures rely on SetFailed-driven recycling.
+    auto cleanup_subchan = butil::MakeScopeGuard([&]() noexcept {
+        sub_chan->BeforeRecycle(nullptr);
+    });
+
     SocketId sock_id;
     SocketOptions options;
-    options.user = sub_chan;
     options.health_check_interval_s = FLAGS_channel_check_interval;
 
     if (Socket::Create(options, &sock_id) != 0) {
-        delete sub_chan;
         LOG(ERROR) << "Fail to create fake socket for sub channel";
         return -1;
     }
@@ -209,17 +222,25 @@ int ChannelBalancer::AddChannel(ChannelBase* sub_channel,
         LOG(ERROR) << "Fail to address SocketId=" << sock_id;
         return -1;
     }
+    // The socket is fully created and referenced by `ptr'. Attach sub_chan
+    // now; from here on, failures SetFailed() the socket and its recycling
+    // runs SubChannel::BeforeRecycle, deleting sub_chan (and chan iff
+    // OWNS_CHANNEL).
+    ptr->set_user(sub_chan);
+    cleanup_subchan.dismiss();
+    auto cleanup_socket = butil::MakeScopeGuard([&]() noexcept {
+        // sub_chan will be deleted when the socket is recycled.
+        ptr->SetFailed();
+        // Permanently prevent revival before releasing the HC reference.
+        ptr->ReleaseAdditionalReference();
+        ptr->ReleaseHCRelatedReference();
+    });
     if (rc > 0 && !ptr->HCEnabled()) {
-        LOG(ERROR) << "Health check of SocketId="
-                   << sock_id << " is disabled";
+        LOG(ERROR) << "Health check of SocketId=" << sock_id << " is disabled";
         return -1;
     }
     if (!AddServer(ServerId(sock_id, subopt.tag))) {
         LOG(ERROR) << "Duplicated sub_channel=" << sub_channel;
-        // sub_chan will be deleted when the socket is recycled.
-        ptr->SetFailed();
-        // Cancel health checking.
-        ptr->ReleaseHCRelatedReference();
         return -1;
     }
     // The health-check-related reference has been held on created.
@@ -228,6 +249,7 @@ int ChannelBalancer::AddChannel(ChannelBase* sub_channel,
         handle->id = sock_id;
         handle->tag = subopt.tag;
     }
+    cleanup_socket.dismiss();
     return 0;
 }
 
@@ -243,9 +265,9 @@ void ChannelBalancer::RemoveAndDestroyChannel(const SelectiveChannel::ChannelHan
             BAIDU_SCOPED_LOCK(_mutex);
             CHECK_EQ(1UL, _chan_map.erase(sub->chan));
         }
-        if (rc == 0) {
-            ptr->ReleaseAdditionalReference();
-        }
+        // Even a failed socket must be marked as permanently removed before
+        // releasing the HC reference, otherwise a concurrent HC can revive it.
+        ptr->ReleaseAdditionalReference();
         // Cancel health checking.
         ptr->ReleaseHCRelatedReference();
     }
@@ -312,7 +334,7 @@ int Sender::IssueRPC(int64_t start_realtime_us) {
     _main_cntl->_current_call.need_feedback = false;
     ChannelBalancer* balancer =
         static_cast<ChannelBalancer*>(_lb.get());
-    if (balancer == NULL) {
+    if (balancer == nullptr) {
         _main_cntl->SetFailed(ECANCELED,
                               "SelectiveChannel balancer is unavailable");
         return -1;
@@ -332,7 +354,7 @@ int Sender::IssueRPC(int64_t start_realtime_us) {
     _main_cntl->_current_call.peer_id = sel_out.fake_sock->id();
 
     Resource r = PopFree();
-    if (r.sub_done == NULL) {
+    if (r.sub_done == nullptr) {
         CHECK(false) << "Impossible!";
         _main_cntl->SetFailed("Impossible happens");
         return -1;
@@ -365,7 +387,7 @@ int Sender::IssueRPC(int64_t start_realtime_us) {
 }
 
 void SubDone::Run() {
-    Controller* main_cntl = NULL;
+    Controller* main_cntl = nullptr;
     const int rc = bthread_id_lock(_cid, (void**)&main_cntl);
     if (rc != 0) {
         // _cid must be valid because schan does not dtor before cancelling
@@ -398,8 +420,17 @@ void SubDone::Run() {
         main_cntl->_error_code = _cntl._error_code;
     } else {
         if (_cntl._response != main_cntl->_response) {
-            main_cntl->_response->GetReflection()->Swap(
-                main_cntl->_response, _cntl._response);
+            NonreflectableMessageBase* nr_msg =
+                dynamic_cast<NonreflectableMessageBase*>(main_cntl->_response);
+            if (nr_msg != nullptr) {
+                if (!nr_msg->CopyFromSameType(*_cntl._response)) {
+                    main_cntl->SetFailed(
+                        ERESPONSE, "Fail to copy SelectiveChannel response");
+                }
+            } else {
+                main_cntl->_response->GetReflection()->Swap(
+                    main_cntl->_response, _cntl._response);
+            }
         }
     }
     const Controller::CompletionInfo info = { _cid, true };
@@ -426,7 +457,7 @@ void Sender::Run() {
 }
 
 void Sender::Clear() {
-    if (_main_cntl == NULL) {
+    if (_main_cntl == nullptr) {
         return;
     }
     for (int i = 0; i < _nalloc; ++i) {
@@ -437,8 +468,8 @@ void Sender::Clear() {
         _alloc_resources[i] = Resource();
     }
     const CallId cid = _main_cntl->call_id();
-    _main_cntl = NULL;
-    _lb.reset(NULL);
+    _main_cntl = nullptr;
+    _lb.reset(nullptr);
     if (_user_done) {
         _user_done->Run();
     }
@@ -468,7 +499,7 @@ inline Resource Sender::PopFree() {
         r.response->Clear();
         Controller& sub_cntl = r.sub_done->_cntl;
         ExcludedServers* saved_accessed = sub_cntl._accessed;
-        sub_cntl._accessed = NULL;
+        sub_cntl._accessed = nullptr;
         sub_cntl.Reset();
         sub_cntl._accessed = saved_accessed;
         return r;
@@ -478,8 +509,15 @@ inline Resource Sender::PopFree() {
 inline bool Sender::PushFree(const Resource& r) {
     if (_nfree < 2) {
         _free_resources[_nfree++] = r;
-        if (_finished && _nfree == _nalloc) {
-            Clear();
+        if (_finished) {
+            if (_nfree == _nalloc) {
+                Clear();
+            } else {
+                // Let the remaining sub callbacks return their resources.
+                const CallId cid = _main_cntl->call_id();
+                CHECK_EQ(0, bthread_id_unlock(cid));
+            }
+            // Clear() or another callback after unlock may destroy us.
             return false;
         }
         return true;
@@ -491,7 +529,7 @@ inline bool Sender::PushFree(const Resource& r) {
 
 inline const Controller* Sender::SubController(int index) const {
     if (index != 0) {
-        return NULL;
+        return nullptr;
     }
     for (int i = 0; i < _nfree; ++i) {
         if (!_free_resources[i].sub_done->_cntl.Failed()) {
@@ -501,7 +539,7 @@ inline const Controller* Sender::SubController(int index) const {
     if (_nfree != 0) {
         return &_free_resources[_nfree - 1].sub_done->_cntl;
     }
-    return NULL;
+    return nullptr;
 }
 
 }  // namespace schan
@@ -526,11 +564,7 @@ int SelectiveChannel::Init(const char* lb_name, const ChannelOptions* options) {
         LOG(ERROR) << "Already initialized";
         return -1;
     }
-    schan::ChannelBalancer* lb = new (std::nothrow) schan::ChannelBalancer;
-    if (NULL == lb) {
-        LOG(FATAL) << "Fail to new ChannelBalancer";
-        return -1;
-    }
+    schan::ChannelBalancer* lb = new schan::ChannelBalancer;
     if (lb->Init(lb_name) != 0) {
         LOG(ERROR) << "Fail to init lb";
         delete lb;
@@ -543,14 +577,14 @@ int SelectiveChannel::Init(const char* lb_name, const ChannelOptions* options) {
         // Modify some fields to be consistent with behavior of schan.
         _chan._options.connection_type = CONNECTION_TYPE_UNKNOWN;
         _chan._options.succeed_without_server = true;
-        _chan._options.auth = NULL;
+        _chan._options.auth = nullptr;
     }
     _chan._options.protocol = PROTOCOL_UNKNOWN;
     return 0;
 }
 
 bool SelectiveChannel::initialized() const {
-    return _chan._lb != NULL;
+    return _chan._lb != nullptr;
 }
 
 int SelectiveChannel::AddChannel(ChannelBase* sub_channel,
@@ -558,8 +592,13 @@ int SelectiveChannel::AddChannel(ChannelBase* sub_channel,
                                  ChannelHandle* handle) {
     schan::ChannelBalancer* lb =
         static_cast<schan::ChannelBalancer*>(_chan._lb.get());
-    if (lb == NULL) {
+    if (lb == nullptr) {
         LOG(ERROR) << "You must call Init() to initialize a SelectiveChannel";
+        // The ownership contract applies to every failure: take over an
+        // OWNS_CHANNEL sub channel even though it was never registered.
+        if (option.ownership == OWNS_CHANNEL) {
+            delete sub_channel;
+        }
         return -1;
     }
     return lb->AddChannel(sub_channel, option, handle);
@@ -568,7 +607,7 @@ int SelectiveChannel::AddChannel(ChannelBase* sub_channel,
 void SelectiveChannel::RemoveAndDestroyChannel(const ChannelHandle& handle) {
     schan::ChannelBalancer* lb =
         static_cast<schan::ChannelBalancer*>(_chan._lb.get());
-    if (lb == NULL) {
+    if (lb == nullptr) {
         LOG(ERROR) << "You must call Init() to initialize a SelectiveChannel";
         return;
     }
@@ -598,7 +637,7 @@ void SelectiveChannel::CallMethod(
     cntl->add_flag(Controller::FLAGS_DESTROY_CID_IN_DONE);
     const CallId cid = cntl->call_id();
     _chan.CallMethod(method, cntl, request, response, sndr);
-    if (user_done == NULL) {
+    if (user_done == nullptr) {
         Join(cid);
         cntl->OnRPCEnd(butil::gettimeofday_us());
     }
@@ -616,7 +655,7 @@ int SelectiveChannel::CheckHealth() {
 void SelectiveChannel::Describe(
     std::ostream& os, const DescribeOptions& options) const {
     os << "SelectiveChannel[";
-    if (_chan._lb != NULL) {
+    if (_chan._lb != nullptr) {
         _chan._lb->Describe(os, options);
     } else {
         os << "uninitialized";

@@ -20,6 +20,7 @@
 #define BRPC_REDIS_H
 
 #include <unordered_map>
+#include <vector>
 
 #include "brpc/destroyable.h"
 #include "brpc/nonreflectable_message.h"
@@ -40,7 +41,7 @@ namespace brpc {
 //   RedisRequest request;
 //   request.AddCommand("PING");
 //   RedisResponse response;
-//   channel.CallMethod(&controller, &request, &response, NULL/*done*/);
+//   channel.CallMethod(&controller, &request, &response, nullptr/*done*/);
 //   if (!cntl.Failed()) {
 //       LOG(INFO) << response.reply(0);
 //   }
@@ -66,6 +67,8 @@ public:
     //   butil::StringPiece components[] = { "set", "key", "value" };
     //   request.AddCommandByComponents(components, arraysize(components));
     bool AddCommandByComponents(const butil::StringPiece* components, size_t n);
+    // Convenient when the components are already held in a vector.
+    bool AddCommandByComponents(const std::vector<butil::StringPiece>& components);
 
     // Add a command with variadic args to this request.
     // The reason that adding so many overloads rather than using ... is that
@@ -152,7 +155,7 @@ public:
         if (index < reply_size()) {
             return (index == 0 ? _first_reply : _other_replies[index - 1]);
         }
-        static RedisReply redis_nil(NULL);
+        static RedisReply redis_nil(nullptr);
         return redis_nil;
     }
 
@@ -252,6 +255,10 @@ public:
     // just like what redis-server does.
     // `args' is the array of request command. For example, "set somekey somevalue"
     // corresponds to args[0]=="set", args[1]=="somekey" and args[2]=="somevalue".
+    // Both `args' and the underlying string buffers referenced by its StringPiece
+    // elements are only valid during the current Run() call. Handlers that buffer
+    // commands across Run() calls (for example, batched or transaction handlers)
+    // must copy the argument strings instead of retaining StringPiece views.
     // `output', which should be filled by user, is the content that sent to client side.
     // Read brpc/src/redis_reply.h for more usage.
     // `flush_batched' indicates whether the user should flush all the results of
@@ -290,6 +297,8 @@ public:
     // which should return CONTINUE.
     // 5) An ending marker(exec) is found in transaction_handler.Run(), user exeuctes all
     // the commands and return OK. This Transation is done.
+    // Note: argument strings passed to Run() are not retained across reads; the
+    // transaction handler must copy any arguments it needs to keep until exec.
     virtual RedisCommandHandler* NewTransactionHandler();
 };
 

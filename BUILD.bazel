@@ -20,6 +20,18 @@ licenses(["notice"])  # Apache v2
 
 exports_files(["LICENSE"])
 
+# Included by the pre-main shutdown test to control static initialization order.
+exports_files(
+    ["src/bvar/collector.cpp", "src/brpc/rpc_dump.cpp"],
+    visibility = ["//test:__pkg__"],
+)
+
+config_setting(
+    name = "brpc_with_flatbuffers",
+    define_values = {"BRPC_WITH_FLATBUFFERS": "true"},
+    visibility = ["//visibility:public"],
+)
+
 COPTS = [
     "-fno-omit-frame-pointer",
 ] + select({
@@ -46,12 +58,21 @@ DEFINES = [
      "//bazel/config:brpc_with_thrift": ["ENABLE_THRIFT_FRAMED_PROTOCOL=1"],
      "//conditions:default": [],
  }) + select({
+     ":brpc_with_flatbuffers": ["BRPC_WITH_FLATBUFFERS=1"],
+     "//conditions:default": ["BRPC_WITH_FLATBUFFERS=0"],
+ }) + select({
      "//bazel/config:brpc_with_thrift_legacy_version": [],
      "//conditions:default": ["THRIFT_STDCXX=std"],
  }) + select({
      "//bazel/config:brpc_with_rdma": ["BRPC_WITH_RDMA=1"],
      "//conditions:default": [],
  }) + select({
+     "//bazel/config:brpc_with_urma": ["BRPC_WITH_URMA=1"],
+     "//conditions:default": [],
+ }) + select({
+     "//bazel/config:brpc_with_ubring": ["BRPC_WITH_UBRING=1"],
+     "//conditions:default": [],
+ })  + select({
      "//bazel/config:brpc_with_debug_bthread_sche_safety": ["BRPC_DEBUG_BTHREAD_SCHE_SAFETY=1"],
      "//conditions:default": ["BRPC_DEBUG_BTHREAD_SCHE_SAFETY=0"],
  }) + select({
@@ -60,7 +81,10 @@ DEFINES = [
  }) + select({
      "//bazel/config:brpc_with_no_pthread_mutex_hook": ["NO_PTHREAD_MUTEX_HOOK"],
      "//conditions:default": [],
- })
+ }) + select({
+    "//bazel/config:brpc_with_cpu_frequency": ["BUTIL_USE_CPU_FREQUENCY=1"],
+    "//conditions:default": ["BUTIL_USE_CPU_FREQUENCY=0"],
+})
 
 LINKOPTS = [
     "-pthread",
@@ -116,6 +140,22 @@ genrule(
               "//conditions:default": "0",
           }) +
           """
+#ifdef BRPC_WITH_FLATBUFFERS
+#undef BRPC_WITH_FLATBUFFERS
+#endif
+#define BRPC_WITH_FLATBUFFERS """ + select({
+              ":brpc_with_flatbuffers": "1",
+              "//conditions:default": "0",
+          }) +
+          """
+#ifdef BUTIL_USE_CPU_FREQUENCY
+#undef BUTIL_USE_CPU_FREQUENCY
+#endif
+#define BUTIL_USE_CPU_FREQUENCY """ + select({
+              "//bazel/config:brpc_with_cpu_frequency": "1",
+              "//conditions:default": "0",
+          }) +
+          """
 #endif  // BUTIL_CONFIG_H
 EOF
     """,
@@ -128,6 +168,7 @@ BUTIL_SRCS = [
     "src/butil/third_party/icu/icu_utf.cc",
     "src/butil/third_party/superfasthash/superfasthash.c",
     "src/butil/third_party/modp_b64/modp_b64.cc",
+    "src/butil/third_party/modp_b64/modp_b64_rvv.cc",
     "src/butil/third_party/symbolize/demangle.cc",
     "src/butil/third_party/symbolize/symbolize.cc",
     "src/butil/third_party/snappy/snappy-sinksource.cc",
@@ -188,6 +229,7 @@ BUTIL_SRCS = [
     "src/butil/strings/string_number_conversions.cc",
     "src/butil/strings/string_split.cc",
     "src/butil/strings/string_piece.cc",
+    "src/butil/string_compare_rvv.cc",
     "src/butil/strings/string_util.cc",
     "src/butil/strings/string_util_constants.cc",
     "src/butil/strings/stringprintf.cc",
@@ -255,6 +297,7 @@ objc_library(
     hdrs = [
         "src/butil/atomicops.h",
         "src/butil/atomicops_internals_atomicword_compat.h",
+        "src/butil/atomicops_internals_arm64_gcc.h",
         "src/butil/atomicops_internals_mac.h",
         "src/butil/base_export.h",
         "src/butil/basictypes.h",
@@ -280,7 +323,6 @@ objc_library(
         "src/butil/memory/aligned_memory.h",
         "src/butil/memory/scoped_policy.h",
         "src/butil/memory/scoped_ptr.h",
-        "src/butil/move.h",
         "src/butil/port.h",
         "src/butil/posix/eintr_wrapper.h",
         "src/butil/scoped_generic.h",
@@ -405,7 +447,10 @@ cc_library(
     deps = [
         ":butil",
     ]  + select({
-        "//bazel/config:with_babylon_counter": ["@babylon//:concurrent_counter"],
+        "//bazel/config:with_babylon_counter": [
+            "@babylon//:concurrent_counter",
+            "@babylon//:concurrent_thread_local",
+        ],
         "//conditions:default": [],
     }),
 )
@@ -506,7 +551,7 @@ filegroup(
     srcs = glob([
         "src/brpc/*.proto",
         "src/brpc/policy/*.proto",
-        "src/brpc/rdma/*.proto",
+        "src/brpc/urma/*.proto",
     ]),
     visibility = ["//visibility:public"],
 )
@@ -519,9 +564,45 @@ brpc_proto_library(
     visibility = ["//visibility:public"],
 )
 
-cc_library(
-    name = "brpc",
-    srcs = glob([
+FLATBUFFERS_META_HEADER = "src/brpc/policy/flatbuffers_rpc_meta_generated.h"
+
+genrule(
+    name = "flatbuffers_rpc_meta",
+    srcs = ["src/brpc/policy/flatbuffers_rpc_meta.fbs"],
+    outs = [FLATBUFFERS_META_HEADER],
+    cmd = select({
+        ":brpc_with_flatbuffers": "$(location @com_github_google_flatbuffers//:flatc) --cpp -o $(@D) $<",
+        "//conditions:default": "exit 1",
+    }),
+    target_compatible_with = select({
+        ":brpc_with_flatbuffers": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tools = select({
+        ":brpc_with_flatbuffers": ["@com_github_google_flatbuffers//:flatc"],
+        "//conditions:default": [],
+    }),
+)
+
+FLATBUFFERS_SRC_PATTERNS = [
+    "src/brpc/flatbuffers/*.cpp",
+    "src/brpc/policy/flatbuffers_protocol.cpp",
+]
+
+URMA_SRC_PATTERNS = [
+    "src/brpc/urma/*.cpp",
+    "src/brpc/urma/**/*.cpp",
+]
+
+# Keep URMA implementation sources out of BRPC_BASE_SRCS. They are added only
+# by the select() below so the mock can never leak into a real-liburma link.
+URMA_SRCS = glob(
+    URMA_SRC_PATTERNS,
+    exclude = ["src/brpc/urma/mock_urma.cpp"],
+)
+
+BRPC_BASE_SRCS = glob(
+    [
         "src/brpc/*.cpp",
         "src/brpc/**/*.cpp",
     ],
@@ -531,24 +612,49 @@ cc_library(
         "src/brpc/policy/thrift_protocol.cpp",
         "src/brpc/event_dispatcher_epoll.cpp",
         "src/brpc/event_dispatcher_kqueue.cpp",
-    ]) + select({
+    ] + URMA_SRC_PATTERNS + FLATBUFFERS_SRC_PATTERNS,
+)
+
+cc_library(
+    name = "brpc",
+    srcs = BRPC_BASE_SRCS + select({
         "//bazel/config:brpc_with_thrift": glob([
             "src/brpc/thrift*.cpp",
             "src/brpc/**/thrift*.cpp",
         ]),
         "//conditions:default": [],
+    }) + select({
+        ":brpc_with_flatbuffers": glob(FLATBUFFERS_SRC_PATTERNS),
+        "//conditions:default": [],
+    }) + select({
+        "//bazel/config:brpc_with_urma_use_real": URMA_SRCS,
+        "//bazel/config:brpc_with_urma": URMA_SRCS + [
+            "src/brpc/urma/mock_urma.cpp",
+        ],
+        "//conditions:default": [],
     }),
-    hdrs = glob([
-        "src/brpc/*.h",
-        "src/brpc/**/*.h",
-        "src/brpc/event_dispatcher_epoll.cpp",
-        "src/brpc/event_dispatcher_kqueue.cpp",
-    ]),
+    hdrs = glob(
+        [
+            "src/brpc/*.h",
+            "src/brpc/**/*.h",
+            "src/brpc/event_dispatcher_epoll.cpp",
+            "src/brpc/event_dispatcher_kqueue.cpp",
+        ],
+        exclude = [FLATBUFFERS_META_HEADER],
+    ) + select({
+        ":brpc_with_flatbuffers": [":flatbuffers_rpc_meta"],
+        "//conditions:default": [],
+    }),
     copts = COPTS,
-    includes = [
-        "src/",
-    ],
-    linkopts = LINKOPTS,
+    includes = ["src/"],
+    linkopts = LINKOPTS + select({
+        "//bazel/config:brpc_with_urma_use_real": ["-lurma"],
+        "//conditions:default": [],
+    }),
+    local_defines = select({
+        "//bazel/config:brpc_with_google_crc32c": ["BRPC_WITH_GOOGLE_CRC32C"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
     deps = [
         ":brpc_internal_cc_proto",
@@ -559,9 +665,21 @@ cc_library(
         ":mcpack2pb",
         "@com_github_google_leveldb//:leveldb",
     ] + select({
+        "//bazel/config:brpc_with_google_crc32c": ["@com_github_google_crc32c//:crc32c"],
+        "//conditions:default": [],
+    }) + select({
+        "//bazel/config:brpc_with_urma_download_headers_disabled": [],
+        "//bazel/config:brpc_with_urma": [
+            "@umdk//:urma_headers",
+        ],
+        "//conditions:default": [],
+    }) + select({
         "//bazel/config:brpc_with_thrift": [
             "@org_apache_thrift//:thrift",
         ],
+        "//conditions:default": [],
+    }) + select({
+        ":brpc_with_flatbuffers": ["@com_github_google_flatbuffers//:runtime_cc"],
         "//conditions:default": [],
     }),
 )

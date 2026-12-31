@@ -36,6 +36,12 @@ config_setting(
     define_values = {"BRPC_WITH_GLOG": "true"},
 )
 
+config_setting(
+    name = "brpc_with_cpu_frequency",
+    define_values = {"BUTIL_USE_CPU_FREQUENCY": "true"},
+    visibility = ["//visibility:public"],
+)
+
 selects.config_setting_group(
     name = "brpc_with_mesalink",
     match_any = [
@@ -93,14 +99,44 @@ config_setting(
 )
 
 config_setting(
+    name = "brpc_with_google_crc32c",
+    define_values = {"BRPC_WITH_GOOGLE_CRC32C": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
     name = "darwin",
-    values = {"cpu": "darwin"},
+    constraint_values = ["@platforms//os:macos"],
     visibility = ["//:__subpkgs__"],
 )
 
 config_setting(
     name = "brpc_with_rdma",
     define_values = {"BRPC_WITH_RDMA": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "brpc_with_urma",
+    define_values = {"BRPC_WITH_URMA": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "brpc_with_urma_use_real",
+    define_values = {
+        "BRPC_WITH_URMA": "true",
+        "BRPC_URMA_USE_MOCK": "false",
+    },
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "brpc_with_urma_download_headers_disabled",
+    define_values = {
+        "BRPC_WITH_URMA": "true",
+        "BRPC_DOWNLOAD_URMA_HEADERS": "false",
+    },
     visibility = ["//visibility:public"],
 )
 
@@ -148,5 +184,11 @@ config_setting(
 config_setting(
     name = "with_babylon_counter",
     define_values = {"with_babylon_counter": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "brpc_with_ubring",
+    define_values = {"BRPC_WITH_UBRING": "true"},
     visibility = ["//visibility:public"],
 )

@@ -21,6 +21,7 @@
 #include "butil/atomicops.h"
 #include "butil/time.h"
 #include "butil/macros.h"
+#include "butil/thread_local.h"
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/parallel_channel.h"
 
@@ -34,7 +35,7 @@ struct Memory {
     int size;
     void* ptr;
 };
-static __thread Memory tls_cached_pchan_mem = { 0, NULL };
+static BUTIL_THREAD_LOCAL(Memory, tls_cached_pchan_mem, { 0, nullptr });
 #endif
 
 class ParallelChannelDone : public google::protobuf::Closure {
@@ -59,7 +60,7 @@ private:
 public:
     class SubDone : public google::protobuf::Closure {
     public:
-        SubDone() : shared_data(NULL) {
+        SubDone() : shared_data(nullptr) {
         }
 
         ~SubDone() override {
@@ -102,28 +103,28 @@ public:
         if (ndone != nchan) {
             req_size += sizeof(int) * nchan;
         }
-        void* mem = NULL;
+        void* mem = nullptr;
         int memsize = 0;
 #ifdef BRPC_CACHE_PCHAN_MEM
-        Memory pchan_mem = tls_cached_pchan_mem;
+        Memory pchan_mem = tls_cached_pchan_mem();
         if (pchan_mem.size >= req_size) {  // use tls if it's big enough
             mem = pchan_mem.ptr;
             memsize = pchan_mem.size;
             pchan_mem.size = 0;
-            pchan_mem.ptr = NULL;
-            tls_cached_pchan_mem = pchan_mem;
+            pchan_mem.ptr = nullptr;
+            tls_cached_pchan_mem() = pchan_mem;
         } else {
             mem = malloc(req_size);
             memsize = req_size;
-            if (BAIDU_UNLIKELY(NULL == mem)) {
-                return NULL;
+            if (BAIDU_UNLIKELY(nullptr == mem)) {
+                return nullptr;
             }
         }
 #else
         mem = malloc(req_size);
         memsize = req_size;
-        if (BAIDU_UNLIKELY(NULL == mem)) {
-            return NULL;
+        if (BAIDU_UNLIKELY(nullptr == mem)) {
+            return nullptr;
         }
 #endif
         auto d = new (mem) ParallelChannelDone(
@@ -156,12 +157,12 @@ public:
     }
 
     static void Destroy(ParallelChannelDone* d) {
-        if (d != NULL) {
+        if (d != nullptr) {
             for (int i = 0; i < d->_ndone; ++i) {
                 d->sub_done(i)->~SubDone();
             }
 #ifdef BRPC_CACHE_PCHAN_MEM
-            Memory pchan_mem = tls_cached_pchan_mem;
+            Memory pchan_mem = tls_cached_pchan_mem();
             if (pchan_mem.size != 0) {
                 // free the memory if tls already has sth.
                 d->~ParallelChannelDone();
@@ -170,7 +171,7 @@ public:
                 pchan_mem.size = d->_memsize;
                 pchan_mem.ptr = d;
                 d->~ParallelChannelDone();
-                tls_cached_pchan_mem = pchan_mem;
+                tls_cached_pchan_mem() = pchan_mem;
             }
 #else
             d->~ParallelChannelDone();
@@ -189,12 +190,12 @@ public:
         } else {
             CHECK(ECANCELED == ec || ERPCTIMEDOUT == ec) << "ec=" << ec;
         }
-        OnSubDoneRun(NULL);
+        OnSubDoneRun(nullptr);
     }
 
     static void* RunOnComplete(void* arg) {
         static_cast<ParallelChannelDone*>(arg)->OnComplete();
-        return NULL;
+        return nullptr;
     }
 
     // For otherwhere to know if they're in the same thread.
@@ -213,7 +214,7 @@ public:
     }
     
     void OnSubDoneRun(SubDone* fin) {
-        if (fin != NULL) {
+        if (fin != nullptr) {
             // [ called from SubDone::Run() ]
 
             int error_code = fin->cntl.ErrorCode();
@@ -287,7 +288,7 @@ public:
         }
         butil::atomic_thread_fence(butil::memory_order_acquire);
 
-        if (fin != NULL &&
+        if (fin != nullptr &&
             !_cntl->is_done_allowed_to_run_in_place() &&
             IsSameThreadAsCallMethod()) {
             // A sub channel's CallMethod calls a subdone directly, create a
@@ -321,7 +322,7 @@ public:
                 SubDone* sd = sub_done(i);
                 google::protobuf::Message* sub_res = sd->cntl._response;
                 if (!sd->cntl.FailedInline()) {  // successful calls only.
-                    if (sd->merger == NULL) {
+                    if (sd->merger == nullptr) {
                         try {
                             _cntl->_response->MergeFrom(*sub_res);
                         } catch (const std::exception& e) {
@@ -413,7 +414,7 @@ public:
     }
     
     int sub_channel_size() const { return _nchan; }
-    // Different from sub_done(), sub_channel_controller returns NULL for
+    // Different from sub_done(), sub_channel_controller returns nullptr for
     // invalid accesses and never crashes.
     const Controller* sub_channel_controller(int i) const {
         if (i >= 0 && i < _nchan) {
@@ -425,7 +426,7 @@ public:
                 return &sub_done(offset)->cntl;
             }
         }
-        return NULL;
+        return nullptr;
     }
 
 private:
@@ -460,7 +461,7 @@ const Controller* GetSubControllerOfParallelChannel(
 }
 
 int ParallelChannel::Init(const ParallelChannelOptions* options) {
-    if (options != NULL) {
+    if (options != nullptr) {
         _options = *options;
     }
     return 0;
@@ -470,7 +471,7 @@ int ParallelChannel::AddChannel(ChannelBase* sub_channel,
                                 ChannelOwnership ownership,
                                 CallMapper* call_mapper,
                                 ResponseMerger* merger) {
-    if (NULL == sub_channel) {
+    if (nullptr == sub_channel) {
         LOG(ERROR) << "Param[sub_channel] is NULL";
         return -1;
     }
@@ -490,7 +491,7 @@ int ParallelChannel::AddChannel(ChannelBase* sub_channel,
                                 ChannelOwnership ownership,
                                 const butil::intrusive_ptr<CallMapper>& call_mapper,
                                 const butil::intrusive_ptr<ResponseMerger>& merger) {
-    if (NULL == sub_channel) {
+    if (nullptr == sub_channel) {
         LOG(ERROR) << "Param[sub_channel] is NULL";
         return -1;
     }
@@ -569,12 +570,12 @@ void* ParallelChannel::RunDoneAndDestroy(void* arg) {
     Controller* c = static_cast<Controller*>(arg);
     // Move done out from the controller.
     google::protobuf::Closure* done = c->_done;
-    c->_done = NULL;
+    c->_done = nullptr;
     // Save call_id from the controller which may be deleted after Run().
     const bthread_id_t cid = c->call_id();
     done->Run();
     CHECK_EQ(0, bthread_id_unlock_and_destroy(cid));
-    return NULL;
+    return nullptr;
 }
 
 void ParallelChannel::CallMethod(
@@ -590,7 +591,7 @@ void ParallelChannel::CallMethod(
     cntl->_pchan_sub_count = nchan;
 
     const CallId cid = cntl->call_id();
-    const int rc = bthread_id_lock(cid, NULL);
+    const int rc = bthread_id_lock(cid, nullptr);
     if (rc != 0) {
         CHECK_EQ(EINVAL, rc);
         if (!cntl->FailedInline()) {
@@ -608,7 +609,7 @@ void ParallelChannel::CallMethod(
     }
     cntl->set_used_by_rpc();
 
-    ParallelChannelDone* d = NULL;
+    ParallelChannelDone* d = nullptr;
     int ndone = nchan;
     int fail_limit = 1;
     int success_limit = 1;
@@ -619,8 +620,8 @@ void ParallelChannel::CallMethod(
         // The call_id is cancelled before RPC.
         goto FAIL;
     }
-    // we don't support http whose response is NULL.
-    if (response == NULL) {
+    // we don't support http whose response is nullptr.
+    if (response == nullptr) {
         cntl->SetFailed(EINVAL, "response must be non-NULL");
         goto FAIL;
     }
@@ -631,7 +632,7 @@ void ParallelChannel::CallMethod(
 
     for (int i = 0; i < nchan; ++i) {
         SubChan& sub_chan = _chans[i];
-        if (sub_chan.call_mapper != NULL) {
+        if (sub_chan.call_mapper != nullptr) {
             aps[i] = sub_chan.call_mapper->Map(i, nchan, method, request, response);
             // Test is_skip first because it implies is_bad.
             if (aps[i].is_skip()) {
@@ -643,7 +644,7 @@ void ParallelChannel::CallMethod(
             }
         } else {
             google::protobuf::Message* cur_res = response->New();
-            if (cur_res == NULL) {
+            if (cur_res == nullptr) {
                 cntl->SetFailed(ENOMEM, "Fail to new response");
                 goto FAIL;
             }
@@ -681,7 +682,7 @@ void ParallelChannel::CallMethod(
 
     d = ParallelChannelDone::Create(
         fail_limit, success_limit, ndone, aps, nchan, cntl, done);
-    if (NULL == d) {
+    if (nullptr == d) {
         cntl->SetFailed(ENOMEM, "Fail to new ParallelChannelDone");
         goto FAIL;
     }
@@ -728,7 +729,7 @@ void ParallelChannel::CallMethod(
     for (int i = 0, j = 0; i < nchan; ++i) {
         if (!aps[i].is_skip()) {
             ParallelChannelDone::SubDone* sd = d->sub_done(j++);
-            if (NULL != _chans[i].call_mapper) {
+            if (nullptr != _chans[i].call_mapper) {
                 _chans[i].call_mapper->MapController(i, nchan, cntl, &sd->cntl);
             } else {
                 // Forward the attachment to each sub call.
@@ -749,7 +750,7 @@ void ParallelChannel::CallMethod(
         // Destroy()-ed) because we may need to check requests for debugging
         // purposes.
     }
-    if (done == NULL) {
+    if (done == nullptr) {
         Join(cid);
         cntl->OnRPCEnd(butil::gettimeofday_us());
     }
@@ -758,8 +759,8 @@ void ParallelChannel::CallMethod(
 FAIL:
     // The RPC was failed after locking call_id and before calling sub channels.
     if (d) {
-        // Set the _done to NULL to make sure cntl->sub(any_index) is NULL.
-        cntl->_done = NULL;
+        // Set the _done to nullptr to make sure cntl->sub(any_index) is nullptr.
+        cntl->_done = nullptr;
         ParallelChannelDone::Destroy(d);
     }
     if (done) {
@@ -772,7 +773,7 @@ FAIL:
             if (bthread_start_background(&bh, &attr, RunDoneAndDestroy, cntl) == 0) {
                 return;
             }
-            cntl->_done = NULL;
+            cntl->_done = nullptr;
             LOG(FATAL) << "Fail to start bthread";
         }
         done->Run();

@@ -30,8 +30,10 @@ static bool DBUG = false;  // Set to true to enable debug logs
     }                                              \
   } while (0)
 
+#include <cinttypes>
 #include <iostream>
 
+#include "brpc/details/json_util.h"
 #include "brpc/policy/couchbase_protocol.h"
 #include "brpc/proto_base.pb.h"
 #include "butil/logging.h"
@@ -45,8 +47,8 @@ namespace brpc {
 
 // Couchbase protocol constants
 namespace {
-[[maybe_unused]] constexpr uint32_t APPLE_VBUCKET_COUNT = 64;
-constexpr uint32_t DEFAULT_VBUCKET_COUNT = 1024;
+constexpr uint32_t APPLE_VBUCKET_COUNT ALLOW_UNUSED = 64;
+constexpr uint32_t DEFAULT_VBUCKET_COUNT ALLOW_UNUSED = 1024;
 constexpr int CONNECTION_ID_SIZE = 33;
 constexpr size_t RANDOM_ID_HEX_SIZE = 67;  // 33 bytes * 2 + null terminator
 }  // namespace
@@ -123,12 +125,14 @@ bool CouchbaseManifestManager::jsonToCollectionManifest(
     return false;
   }
 
-  // Parse JSON using RapidJSON
   BUTIL_RAPIDJSON_NAMESPACE::Document document;
-  document.Parse(json.c_str());
-
-  if (document.HasParseError()) {
-    DEBUG_PRINT("Failed to parse JSON: " << document.GetParseError());
+  if (!ParseJsonWithDepthLimit(json, &document)) {
+    if (document.HasParseError()) {
+      DEBUG_PRINT("Failed to parse JSON: " << document.GetParseError());
+    } else {
+      DEBUG_PRINT("Rejected JSON: embedded NUL or nesting exceeds "
+                  << kMaxJsonDepth << " levels (including the root)");
+    }
     return false;
   }
 
@@ -258,8 +262,8 @@ bool CouchbaseManifestManager::refreshCollectionManifest(
   CouchbaseOperations::CouchbaseResponse temp_get_manifest_response;
   brpc::Controller temp_cntl;
   temp_get_manifest_request.getCollectionManifest();
-  channel->CallMethod(NULL, &temp_cntl, &temp_get_manifest_request,
-                      &temp_get_manifest_response, NULL);
+  channel->CallMethod(nullptr, &temp_cntl, &temp_get_manifest_request,
+                      &temp_get_manifest_response, nullptr);
   if (temp_cntl.Failed()) {
     DEBUG_PRINT("Failed to get collection manifest: bRPC controller error "
                 << temp_cntl.ErrorText());
@@ -1067,7 +1071,7 @@ bool CouchbaseOperations::CouchbaseResponse::popGet(std::string* value,
 // MUST NOT have key
 // MUST NOT have value
 bool CouchbaseOperations::CouchbaseResponse::popDelete() {
-  return popStore(policy::CB_BINARY_DELETE, NULL);
+  return popStore(policy::CB_BINARY_DELETE, nullptr);
 }
 
 struct StoreHeaderWithExtras {
@@ -1506,10 +1510,16 @@ bool CouchbaseOperations::CouchbaseResponse::popCollectionId(
 
   if (header.status != 0) {
     // handle error case
-    _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
     // Possibly read error message from value if present
-    size_t value_size =
-        header.total_body_length - header.extras_length - header.key_length;
+    const int64_t value_size = static_cast<int64_t>(header.total_body_length) -
+                               static_cast<int64_t>(header.extras_length) -
+                               static_cast<int64_t>(header.key_length);
+    if (value_size < 0) {
+      butil::string_printf(&_err, "value_size=%" PRId64 " is negative",
+                           value_size);
+      return false;
+    }
+    _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
     if (value_size > 0) {
       std::string err_msg;
       _buf.cutn(&err_msg, value_size);
@@ -1522,9 +1532,14 @@ bool CouchbaseOperations::CouchbaseResponse::popCollectionId(
   }
 
   // Success case: we expect extras_length >= 12 (8 bytes manifest + 4 bytes
-  // collection id)
-  if (header.extras_length < 12) {
-    butil::string_printf(&_err, "Extras too small to contain collection ID");
+  // collection id). total_body_length counts those extras, so it must be at
+  // least 12 as well; both fields are attacker-controlled and independent.
+  if (header.extras_length < 12 || header.total_body_length < 12) {
+    butil::string_printf(&_err,
+                         "extras_length=%u/total_body_length=%u is smaller "
+                         "than the 12 bytes a collection ID requires",
+                         static_cast<unsigned>(header.extras_length),
+                         static_cast<unsigned>(header.total_body_length));
     // remove the response from buffer so you don't re‐process
     _buf.pop_front(sizeof(header) + header.total_body_length);
     return false;
@@ -1549,7 +1564,10 @@ bool CouchbaseOperations::CouchbaseResponse::popCollectionId(
   *collection_id = static_cast<int>(cid_host);
   _buf.pop_front(sizeof(cid_net));
 
-  _buf.pop_front(header.total_body_length);
+  // The 12 extras bytes read above are part of total_body_length; only the
+  // remainder of the body is still in the buffer. Popping total_body_length
+  // again would consume 12 bytes of the next pipelined response.
+  _buf.pop_front(header.total_body_length - 12);
   _err.clear();
   return true;
 }
@@ -1583,10 +1601,16 @@ bool CouchbaseOperations::CouchbaseResponse::popManifest(
     if (header.key_length != 0) {
       DEBUG_PRINT("Get Collections Manifest response must not have key");
     }
-    _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
     // Possibly read error message from value if present
-    size_t value_size =
-        header.total_body_length - header.extras_length - header.key_length;
+    const int64_t value_size = static_cast<int64_t>(header.total_body_length) -
+                               static_cast<int64_t>(header.extras_length) -
+                               static_cast<int64_t>(header.key_length);
+    if (value_size < 0) {
+      butil::string_printf(&_err, "value_size=%" PRId64 " is negative",
+                           value_size);
+      return false;
+    }
+    _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
     if (value_size > 0) {
       std::string err_msg;
       _buf.cutn(&err_msg, value_size);
@@ -1599,8 +1623,14 @@ bool CouchbaseOperations::CouchbaseResponse::popManifest(
   }
 
   // Success case: the manifest should be in the value section
-  size_t value_size =
-      header.total_body_length - header.extras_length - header.key_length;
+  const int64_t value_size = static_cast<int64_t>(header.total_body_length) -
+                             static_cast<int64_t>(header.extras_length) -
+                             static_cast<int64_t>(header.key_length);
+  if (value_size < 0) {
+    butil::string_printf(&_err, "value_size=%" PRId64 " is negative",
+                         value_size);
+    return false;
+  }
   if (value_size == 0) {
     butil::string_printf(&_err, "No manifest data in response");
     _buf.pop_front(sizeof(header) + header.total_body_length);
@@ -1872,7 +1902,7 @@ bool sendRequest(CouchbaseOperations::operation_type op_type, const std::string&
                                  // that indicates the collectionID is not found
     return false;
   }
-  channel->CallMethod(NULL, &cntl, request, response, NULL);
+  channel->CallMethod(nullptr, &cntl, request, response, nullptr);
   if (cntl.Failed()) {
     DEBUG_PRINT("Failed to perform operation on key: "
                 << key << " to Couchbase: " << cntl.ErrorText());
@@ -1925,7 +1955,7 @@ bool sendRequest(CouchbaseOperations::operation_type op_type, const std::string&
                        // indicates the collectionID is not found
             return false;
           }
-          channel->CallMethod(NULL, &cntl, request, response, NULL);
+          channel->CallMethod(nullptr, &cntl, request, response, nullptr);
           if (cntl.Failed()) {
             DEBUG_PRINT("Failed to perform operation on key: "
                         << key << " to Couchbase: " << cntl.ErrorText());
@@ -2036,7 +2066,7 @@ bool sendRequest(CouchbaseOperations::operation_type op_type, const std::string&
                 "Unsupported operation type in response pop";
             return false;
         }
-        channel->CallMethod(NULL, &cntl, request, response, NULL);
+        channel->CallMethod(nullptr, &cntl, request, response, nullptr);
         if (cntl.Failed()) {
           DEBUG_PRINT("Failed to perform operation on key: "
                       << key << " to Couchbase: " << cntl.ErrorText());
@@ -2235,7 +2265,7 @@ CouchbaseOperations::Result CouchbaseOperations::authenticateAll(
     result.success = false;
     return result;
   }
-  new_channel->CallMethod(NULL, &cntl, &request, &response, NULL);
+  new_channel->CallMethod(nullptr, &cntl, &request, &response, nullptr);
   if (cntl.Failed()) {
     DEBUG_PRINT("Failed to access Couchbase: " << cntl.ErrorText());
     delete new_channel;
@@ -2292,7 +2322,7 @@ CouchbaseOperations::Result CouchbaseOperations::selectBucket(
     result.value = "";
     return result;
   }
-  channel_->CallMethod(NULL, &cntl, &request, &response, NULL);
+  channel_->CallMethod(nullptr, &cntl, &request, &response, nullptr);
   if (cntl.Failed()) {
     DEBUG_PRINT("Failed to select bucket: "
                 << bucket_name << " from Couchbase: " << cntl.ErrorText());
@@ -2301,7 +2331,7 @@ CouchbaseOperations::Result CouchbaseOperations::selectBucket(
     result.error_message = cntl.ErrorText();
     return result;
   }
-  if (response.popSelectBucket(NULL) == false) {
+  if (response.popSelectBucket(nullptr) == false) {
     result.success = false;
     result.value = "";
     result.error_message = response.lastError();
@@ -2383,7 +2413,7 @@ CouchbaseOperations::Result CouchbaseOperations::version() {
     result.value = "";
     return result;
   }
-  channel_->CallMethod(NULL, &cntl, &request, &response, NULL);
+  channel_->CallMethod(nullptr, &cntl, &request, &response, nullptr);
   if (cntl.Failed()) {
     DEBUG_PRINT("Failed to get version from Couchbase: " << cntl.ErrorText());
     result.success = false;
@@ -2495,8 +2525,8 @@ std::vector<CouchbaseOperations::Result> CouchbaseOperations::executePipeline() 
   }
 
   brpc::Controller cntl;
-  channel_->CallMethod(NULL, &cntl, &pipeline_request_couchbase_req,
-                       &pipeline_response_couchbase_resp, NULL);
+  channel_->CallMethod(nullptr, &cntl, &pipeline_request_couchbase_req,
+                       &pipeline_response_couchbase_resp, nullptr);
 
   if (cntl.Failed()) {
     DEBUG_PRINT("Pipeline execution failed: " << cntl.ErrorText());
@@ -2541,7 +2571,7 @@ std::vector<CouchbaseOperations::Result> CouchbaseOperations::executePipeline() 
         break;
       }
       case UPSERT: {
-        if (response->popUpsert(NULL) == false) {
+        if (response->popUpsert(nullptr) == false) {
           result.success = false;
           result.value = "";
           result.error_message = response->lastError();
@@ -2554,7 +2584,7 @@ std::vector<CouchbaseOperations::Result> CouchbaseOperations::executePipeline() 
         break;
       }
       case ADD: {
-        if (response->popAdd(NULL) == false) {
+        if (response->popAdd(nullptr) == false) {
           result.success = false;
           result.value = "";
           result.error_message = response->lastError();

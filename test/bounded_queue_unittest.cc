@@ -23,14 +23,22 @@
 
 namespace {
 
+TEST(BoundedQueueTest, max_capacity) {
+    char storage[36 * sizeof(int)];
+    butil::BoundedQueue<int> q(storage, sizeof(storage),
+                               butil::NOT_OWN_STORAGE);
+
+    EXPECT_EQ(static_cast<size_t>(0xFFFFFFFFULL), q.max_capacity());
+}
+
 TEST(BoundedQueueTest, sanity) {
     const int N = 36;
     char storage[N * sizeof(int)];
     butil::BoundedQueue<int> q(storage, sizeof(storage), butil::NOT_OWN_STORAGE);
     ASSERT_EQ(0ul, q.size());
     ASSERT_TRUE(q.empty());
-    ASSERT_TRUE(NULL == q.top());
-    ASSERT_TRUE(NULL == q.bottom());
+    ASSERT_TRUE(nullptr == q.top());
+    ASSERT_TRUE(nullptr == q.bottom());
     for (int i = 1; i <= N; ++i) {
         if (i % 2 == 0) {
             ASSERT_TRUE(q.push(i));

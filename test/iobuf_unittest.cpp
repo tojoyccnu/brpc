@@ -16,6 +16,7 @@
 // under the License.
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/socket.h>                // socketpair
 #include <errno.h>                     // errno
@@ -23,12 +24,14 @@
 #include <stdlib.h>
 #include <memory>
 #include <cstring>
+#include <thread>
 #if HAS_NLOHMANN_JSON
 #include <nlohmann/json.hpp>
 #endif // HAS_NLOHMANN_JSON
 #include <butil/files/temp_file.h>      // TempFile
 #include <butil/containers/flat_map.h>
 #include <butil/macros.h>
+#include <butil/memory/scope_guard.h>
 #include <butil/time.h>                 // Timer
 #include <butil/fd_utility.h>           // make_non_blocking
 #include <butil/iobuf.h>
@@ -41,8 +44,6 @@
 
 namespace butil {
 namespace iobuf {
-extern void* (*blockmem_allocate)(size_t);
-extern void (*blockmem_deallocate)(void*);
 extern void reset_blockmem_allocate_and_deallocate();
 extern int32_t block_shared_count(butil::IOBuf::Block const* b);
 extern uint32_t block_cap(butil::IOBuf::Block const* b);
@@ -64,7 +65,7 @@ const size_t BLOCK_OVERHEAD = 32; //impl dependent
 const size_t DEFAULT_PAYLOAD = butil::GetDefaultBlockSize() - BLOCK_OVERHEAD;
 
 void check_tls_block() {
-    ASSERT_EQ((butil::IOBuf::Block*)NULL, butil::iobuf::get_tls_block_head());
+    ASSERT_EQ((butil::IOBuf::Block*)nullptr, butil::iobuf::get_tls_block_head());
     printf("tls_block of butil::IOBuf was deleted\n");
 }
 const int ALLOW_UNUSED check_dummy = butil::thread_atexit(check_tls_block);
@@ -86,15 +87,16 @@ void debug_block_deallocate(void* b) {
 }
 
 inline bool is_debug_allocator_enabled() {
-    return (butil::iobuf::blockmem_allocate == debug_block_allocate);
+    return butil::iobuf::blockmem_allocate.load(butil::memory_order_acquire) ==
+           debug_block_allocate;
 }
 
 void install_debug_allocator() {
     if (!is_debug_allocator_enabled()) {
         butil::iobuf::remove_tls_block_chain();
         s_set.init(1024);
-        butil::iobuf::blockmem_allocate = debug_block_allocate;
-        butil::iobuf::blockmem_deallocate = debug_block_deallocate;
+        butil::iobuf::blockmem_allocate.store(debug_block_allocate, butil::memory_order_release);
+        butil::iobuf::blockmem_deallocate.store(debug_block_deallocate, butil::memory_order_release);
         LOG(INFO) << "<Installed debug create/destroy>";
     }
 }
@@ -131,6 +133,9 @@ protected:
     };
     virtual void TearDown() {
         check_memory_leak();
+        if (is_debug_allocator_enabled()) {
+            butil::iobuf::reset_blockmem_allocate_and_deallocate();
+        }
     };
 };
 
@@ -235,10 +240,10 @@ TEST_F(IOBufTest, append) {
     butil::IOBuf b;
     ASSERT_EQ(0UL, b.length());
     ASSERT_TRUE(b.empty());
-    ASSERT_EQ(-1, b.append(NULL));
+    ASSERT_EQ(-1, b.append(nullptr));
     ASSERT_EQ(0, b.append(""));
     ASSERT_EQ(0, b.append(std::string()));
-    ASSERT_EQ(-1, b.append(NULL, 1));
+    ASSERT_EQ(-1, b.append(nullptr, 1));
     ASSERT_EQ(0, b.append("dummy", 0));
     ASSERT_EQ(0UL, b.length());
     ASSERT_TRUE(b.empty());
@@ -793,7 +798,7 @@ TEST_F(IOBufTest, cut_multiple_into_fd_tiny) {
     for (size_t j = 0; j < ARRAY_SIZE(b1); ++j) {
         ASSERT_TRUE(b1[j]->empty());
         delete (butil::IOPortal*)b1[j];
-        b1[j] = NULL;
+        b1[j] = nullptr;
     }
     ASSERT_EQ((ssize_t)ref.length(),
               b2.append_from_file_descriptor(fds[0], LONG_MAX));
@@ -1074,13 +1079,13 @@ TEST_F(IOBufTest, conversion_with_protobuf) {
     butil::IOBufAsZeroCopyInputStream in_wrapper(buf);
     ASSERT_EQ(0, in_wrapper.ByteCount());
     {
-        const void* dummy_blk = NULL;
+        const void* dummy_blk = nullptr;
         int dummy_size = 0;
         ASSERT_TRUE(in_wrapper.Next(&dummy_blk, &dummy_size));
         ASSERT_EQ(dummy_size, in_wrapper.ByteCount());
         in_wrapper.BackUp(1);
         ASSERT_EQ(dummy_size - 1, in_wrapper.ByteCount());
-        const void* dummy_blk2 = NULL;
+        const void* dummy_blk2 = nullptr;
         int dummy_size2 = 0;
         ASSERT_TRUE(in_wrapper.Next(&dummy_blk2, &dummy_size2));
         ASSERT_EQ(1, dummy_size2);
@@ -1124,12 +1129,12 @@ TEST_F(IOBufTest, extended_backup) {
         butil::IOBufAsZeroCopyOutputStream out_stream2(&src);
         butil::IOBufAsZeroCopyOutputStream & out_stream =
             (i == 0 ? out_stream1 : out_stream2);
-        void* blk1 = NULL;
+        void* blk1 = nullptr;
         int size1 = 0;
         ASSERT_TRUE(out_stream.Next(&blk1, &size1));
         ASSERT_EQ(PLDSIZE, size1);
         ASSERT_EQ(size1, out_stream.ByteCount());
-        void* blk2 = NULL;
+        void* blk2 = nullptr;
         int size2 = 0;
         ASSERT_TRUE(out_stream.Next(&blk2, &size2));
         ASSERT_EQ(PLDSIZE, size2);
@@ -1137,7 +1142,7 @@ TEST_F(IOBufTest, extended_backup) {
         // BackUp a size that's valid for all ZeroCopyOutputStream
         out_stream.BackUp(PLDSIZE / 2);
         ASSERT_EQ(size1 + size2 - PLDSIZE / 2, out_stream.ByteCount());
-        void* blk3 = NULL;
+        void* blk3 = nullptr;
         int size3 = 0;
         ASSERT_TRUE(out_stream.Next(&blk3, &size3));
         ASSERT_EQ((char*)blk2 + PLDSIZE / 2, blk3);
@@ -1147,7 +1152,7 @@ TEST_F(IOBufTest, extended_backup) {
         // BackUp a size that's undefined in regular ZeroCopyOutputStream
         out_stream.BackUp(PLDSIZE * 2);
         ASSERT_EQ(0, out_stream.ByteCount());
-        void* blk4 = NULL;
+        void* blk4 = nullptr;
         int size4 = 0;
         ASSERT_TRUE(out_stream.Next(&blk4, &size4));
         ASSERT_EQ(PLDSIZE, size4);
@@ -1155,7 +1160,7 @@ TEST_F(IOBufTest, extended_backup) {
         if (i == 1) {
             ASSERT_EQ(blk1, blk4);
         }
-        void* blk5 = NULL;
+        void* blk5 = nullptr;
         int size5 = 0;
         ASSERT_TRUE(out_stream.Next(&blk5, &size5));
         ASSERT_EQ(PLDSIZE, size5);
@@ -1172,7 +1177,7 @@ TEST_F(IOBufTest, backup_iobuf_never_called_next) {
         // to check.
         butil::IOBuf dummy;
         butil::IOBufAsZeroCopyOutputStream dummy_stream(&dummy);
-        void* dummy_data = NULL;
+        void* dummy_data = nullptr;
         int dummy_size = 0;
         ASSERT_TRUE(dummy_stream.Next(&dummy_data, &dummy_size));
     }
@@ -1186,19 +1191,19 @@ TEST_F(IOBufTest, backup_iobuf_never_called_next) {
     ASSERT_EQ(-1, out_stream.ByteCount());
     ASSERT_EQ(DEFAULT_PAYLOAD * 2 - 1, src.size());
     ASSERT_EQ(2u, src.backing_block_num());
-    void* data0 = NULL;
+    void* data0 = nullptr;
     int size0 = 0;
     ASSERT_TRUE(out_stream.Next(&data0, &size0));
     ASSERT_EQ(1, size0);
     ASSERT_EQ(0, out_stream.ByteCount());
     ASSERT_EQ(2u, src.backing_block_num());
-    void* data1 = NULL;
+    void* data1 = nullptr;
     int size1 = 0;
     ASSERT_TRUE(out_stream.Next(&data1, &size1));
     ASSERT_EQ(size1, out_stream.ByteCount());
     ASSERT_EQ(3u, src.backing_block_num());
     ASSERT_EQ(N + size1, src.size());
-    void* data2 = NULL;
+    void* data2 = nullptr;
     int size2 = 0;    
     ASSERT_TRUE(out_stream.Next(&data2, &size2));
     ASSERT_EQ(size1 + size2, out_stream.ByteCount());
@@ -1219,7 +1224,7 @@ void *backup_thread(void *arg) {
     butil::IOBufAsZeroCopyOutputStream *wrapper = 
         (butil::IOBufAsZeroCopyOutputStream *)arg;
     wrapper->BackUp(1024);
-    return NULL;
+    return nullptr;
 }
 
 TEST_F(IOBufTest, backup_in_another_thread) {
@@ -1239,8 +1244,8 @@ TEST_F(IOBufTest, backup_in_another_thread) {
         ASSERT_TRUE(wrapper.Next(&data, &len));
         alloc_size += len;
         pthread_t tid;
-        pthread_create(&tid, NULL, backup_thread, &wrapper);
-        pthread_join(tid, NULL);
+        pthread_create(&tid, nullptr, backup_thread, &wrapper);
+        pthread_join(tid, nullptr);
     }
     ASSERT_EQ(alloc_size - 1024 * 10, buf.length()); 
 }
@@ -1361,7 +1366,7 @@ void* cut_into_fd(void* arg) {
         CHECK_EQ(out.pcut_into_file_descriptor(fd, offset + sizeof(int) * i), 
                  (ssize_t)sizeof(int));
     }
-    return NULL;
+    return nullptr;
 }
 
 TEST_F(IOBufTest, cut_into_fd_with_offset_multithreaded) {
@@ -1371,10 +1376,10 @@ TEST_F(IOBufTest, cut_into_fd_with_offset_multithreaded) {
     long fd = open(".out.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     ASSERT_TRUE(fd >= 0) << berror();
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        ASSERT_EQ(0, pthread_create(&threads[i], NULL, cut_into_fd, (void*)fd));
+        ASSERT_EQ(0, pthread_create(&threads[i], nullptr, cut_into_fd, (void*)fd));
     }
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], nullptr);
     }
     for (int i = 0; i < number_per_thread * (int)ARRAY_SIZE(threads); ++i) {
         off_t offset = i * sizeof(int);
@@ -1437,7 +1442,7 @@ TEST_F(IOBufTest, iterate_bytes) {
     std::string saved_a = a.to_string();
     size_t n = 0;
     butil::IOBufBytesIterator it(a);
-    for (; it != NULL; ++it, ++n) {
+    for (; it != nullptr; ++it, ++n) {
         ASSERT_EQ(saved_a[n], *it);
     }
     ASSERT_EQ(saved_a.size(), n);
@@ -1445,7 +1450,7 @@ TEST_F(IOBufTest, iterate_bytes) {
 
     // append more to the iobuf, iterator should still be ended.
     a.append(", this is iobuf");
-    ASSERT_TRUE(it == NULL);
+    ASSERT_TRUE(it == nullptr);
 
     // append more-than-one-block data to the iobuf
     for (int i = 0; i < 1024; ++i) {
@@ -1453,7 +1458,7 @@ TEST_F(IOBufTest, iterate_bytes) {
     }
     saved_a = a.to_string();
     n = 0;
-    for (butil::IOBufBytesIterator it2(a); it2 != NULL; it2++/*intended post++*/, ++n) {
+    for (butil::IOBufBytesIterator it2(a); it2 != nullptr; it2++/*intended post++*/, ++n) {
         ASSERT_EQ(saved_a[n], *it2);
     }
     ASSERT_EQ(saved_a.size(), n);
@@ -1587,7 +1592,7 @@ TEST_F(IOBufTest, copy_to_string_from_iterator) {
     ASSERT_EQ(nc, b0.length());
 }
 
-static void* my_free_params = NULL;
+static void* my_free_params = nullptr;
 static void my_free(void* m) {
     free(m);
     my_free_params = m;
@@ -1603,7 +1608,7 @@ TEST_F(IOBufTest, append_user_data_and_consume) {
             data[i * REP + j] = (char)i;
         }
     }
-    my_free_params = NULL;
+    my_free_params = nullptr;
     ASSERT_EQ(0, b0.append_user_data(data, len, my_free));
     ASSERT_EQ(1UL, b0._ref_num());
     butil::IOBuf::BlockRef r = b0._front_ref();
@@ -1690,7 +1695,7 @@ TEST_F(IOBufTest, append_user_data_and_share) {
             data[i * REP + j] = (char)i;
         }
     }
-    my_free_params = NULL;
+    my_free_params = nullptr;
     ASSERT_EQ(0, b0.append_user_data(data, len, my_free));
     ASSERT_EQ(1UL, b0._ref_num());
     butil::IOBuf::BlockRef r = b0._front_ref();
@@ -1711,7 +1716,7 @@ TEST_F(IOBufTest, append_user_data_and_share) {
                 ASSERT_TRUE(b0.empty());
             }
         }
-        ASSERT_EQ(NULL, my_free_params);
+        ASSERT_EQ(nullptr, my_free_params);
         for (int i = 0; i < 256; ++i) {
             std::string out = bufs[i].to_string();
             ASSERT_EQ((size_t)REP, out.size());
@@ -1741,6 +1746,59 @@ TEST_F(IOBufTest, append_user_data_with_meta) {
     }
 }
 
+TEST_F(IOBufTest, tagged_user_data_meta) {
+    char data[] = "abc";
+    const uint64_t meta = UINT64_C(0x123456789abcdef0);
+    for (uint16_t kind = 0; kind < 8; ++kind) {
+        int releases = 0;
+        butil::IOBuf buf;
+        ASSERT_EQ(0, butil::IOBufPrivateAccessor::append_user_data(
+            &buf, data, 3, [&](void*) { ++releases; }, meta, kind));
+        butil::IOBuf slice;
+        ASSERT_EQ(2u, buf.append_to(&slice, 2, 1));
+        buf.clear();
+        EXPECT_EQ(0, releases);
+
+        const auto* ref = butil::IOBufPrivateAccessor::block_ref(slice, 0);
+        ASSERT_NE(nullptr, ref);
+        EXPECT_EQ(kind, (ref->block->flags & butil::IOBUF_BLOCK_META_MASK) >>
+                         butil::IOBUF_BLOCK_META_SHIFT);
+        EXPECT_EQ(meta, ref->block->u.data_meta);
+        EXPECT_EQ(kind == 0 ? meta : 0, slice.get_first_data_meta());
+        slice.clear();
+        EXPECT_EQ(1, releases);
+    }
+}
+
+TEST_F(IOBufTest, append_stateful_user_data_with_meta) {
+    int calls = 0;
+    auto data = std::make_shared<std::string>("user data");
+    std::weak_ptr<std::string> weak_data = data;
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append_user_data_with_meta(
+        &(*data)[0], data->size(),
+        [data, &calls](void* ptr) {
+            EXPECT_EQ(data->data(), ptr);
+            ++calls;
+        }, UINT64_C(0x123456789abcdef0)));
+    data.reset();
+
+    butil::IOBuf prefix;
+    ASSERT_EQ(4u, buf.cutn(&prefix, 4));
+    butil::IOBuf shared(buf);
+    EXPECT_EQ(UINT64_C(0x123456789abcdef0), prefix.get_first_data_meta());
+    EXPECT_EQ(UINT64_C(0x123456789abcdef0), shared.get_first_data_meta());
+    EXPECT_EQ("user", prefix.to_string());
+    EXPECT_EQ(" data", shared.to_string());
+    buf.clear();
+    prefix.clear();
+    EXPECT_EQ(0, calls);
+    EXPECT_FALSE(weak_data.expired());
+    shared.clear();
+    EXPECT_EQ(1, calls);
+    EXPECT_TRUE(weak_data.expired());
+}
+
 TEST_F(IOBufTest, share_tls_block) {
     butil::iobuf::remove_tls_block_chain();
     butil::IOBuf::Block* b = butil::iobuf::acquire_tls_block();
@@ -1755,11 +1813,11 @@ TEST_F(IOBufTest, share_tls_block) {
     ASSERT_NE(b, b2);
     butil::iobuf::release_tls_block_chain(b);
     ASSERT_EQ(b, butil::iobuf::share_tls_block());
-    // After releasing b, now tls block is b(not full) -> b2(full) -> NULL
+    // After releasing b, now tls block is b(not full) -> b2(full) -> nullptr
     for (size_t i = 0; i < butil::iobuf::block_cap(b); i++) {
         buf.push_back('x');
     }
-    // now tls block is b(full) -> b2(full) -> NULL
+    // now tls block is b(full) -> b2(full) -> nullptr
     butil::IOBuf::Block* head_block = butil::iobuf::share_tls_block();
     ASSERT_EQ(0u, butil::iobuf::block_size(head_block));
     ASSERT_NE(b, head_block);
@@ -1897,6 +1955,41 @@ TEST_F(IOBufTest, reserve_aligned) {
     }
 }
 
+TEST_F(IOBufTest, single_iobuf_default_block_size_shrinks_during_allocation) {
+    install_debug_allocator();
+    butil::iobuf::remove_tls_block_chain();
+    const size_t saved_size = butil::GetDefaultBlockSize();
+    BUTIL_SCOPE_EXIT {
+        butil::iobuf::remove_tls_block_chain();
+        butil::SetDefaultBlockSize(saved_size);
+    };
+    butil::SetDefaultBlockSize(8192);
+    butil::SingleIOBuf buf;
+    ASSERT_NE(nullptr, buf.allocate(4096));
+    buf.reset();
+    ASSERT_EQ(1, butil::iobuf::get_tls_block_count());
+
+    // Releasing the partially used TLS block puts the size change exactly
+    // between the capacity check and allocation of the replacement block.
+    void* data = nullptr;
+    {
+        butil::iobuf::blockmem_deallocate.store([](void* p) {
+            debug_block_deallocate(p);
+            std::thread([] { butil::SetDefaultBlockSize(4096); }).join();
+        }, butil::memory_order_release);
+        BUTIL_SCOPE_EXIT {
+            butil::iobuf::blockmem_deallocate.store(
+                debug_block_deallocate, butil::memory_order_release);
+        };
+        data = buf.allocate(6144);
+    }
+    ASSERT_NE(nullptr, data);
+    ASSERT_EQ(4096u, butil::GetDefaultBlockSize());
+    const auto* block = buf.get_cur_ref().block;
+    EXPECT_EQ(6144u, block->size);
+    EXPECT_LE(block->size, block->cap);
+}
+
 TEST_F(IOBufTest, single_iobuf) {
     butil::IOBuf buf1;
     // It will be freed by IOBuf.
@@ -1906,7 +1999,7 @@ TEST_F(IOBufTest, single_iobuf) {
     size_t total_len = sizeof(src_str);
     strncpy(usr_str, src_str + 8, total_len - 8);
     buf1.append(src_str, 8);
-    buf1.append_user_data(usr_str, total_len - 8, NULL);
+    buf1.append_user_data(usr_str, total_len - 8, nullptr);
     ASSERT_EQ(2, buf1.backing_block_num());
     butil::SingleIOBuf sbuf;
     ASSERT_EQ(0, sbuf.backing_block_num());
@@ -1928,9 +2021,9 @@ TEST_F(IOBufTest, single_iobuf) {
     ASSERT_EQ(0, sbuf2.get_length());
     
     void* buf = sbuf.allocate(1024);
-    ASSERT_TRUE(NULL != buf);
+    ASSERT_TRUE(nullptr != buf);
     buf = sbuf.reallocate_downward(16384, 0, 0);
-    ASSERT_TRUE(NULL != buf);
+    ASSERT_TRUE(nullptr != buf);
     s_len = sbuf.get_length();
     ASSERT_EQ(16384, s_len);
 
@@ -1950,6 +2043,73 @@ TEST_F(IOBufTest, single_iobuf) {
     old_size = sbuf3.get_length();
     p = sbuf3.reallocate_downward(old_size + 16, old_size, 0);
     ASSERT_TRUE(p != nullptr);
+}
+
+TEST_F(IOBufTest, single_iobuf_assign_large_multi_block) {
+    // The message spans more than one BlockRef of the source IOBuf and does
+    // not fit in a default-sized block, so assign() has to concatenate it
+    // into a dedicated block.
+    const uint32_t n1 = 5000;
+    const uint32_t n2 = 6000;
+    char* d1 = (char*)malloc(n1);
+    memset(d1, 'a', n1);
+    char* d2 = (char*)malloc(n2);
+    memset(d2, 'b', n2);
+    butil::IOBuf buf;
+    buf.append_user_data(d1, n1, nullptr);
+    buf.append_user_data(d2, n2, nullptr);
+    ASSERT_EQ(2, buf.backing_block_num());
+
+    butil::SingleIOBuf sbuf;
+    ASSERT_TRUE(sbuf.assign(buf, n1 + n2));
+    ASSERT_EQ(n1 + n2, sbuf.get_length());
+    ASSERT_EQ(std::string(n1, 'a') + std::string(n2, 'b'),
+              std::string((const char*)sbuf.get_begin(), n1 + n2));
+
+    // Assigning again on top of an already assigned SingleIOBuf.
+    ASSERT_TRUE(sbuf.assign(buf, n1 + n2));
+    ASSERT_EQ(n1 + n2, sbuf.get_length());
+    ASSERT_EQ(std::string(n1, 'a') + std::string(n2, 'b'),
+              std::string((const char*)sbuf.get_begin(), n1 + n2));
+}
+
+TEST_F(IOBufTest, single_iobuf_assign_stateful_user_data) {
+    struct Deleter {
+        Deleter(std::shared_ptr<std::string> data, int* copies, int* calls)
+            : data(std::move(data)), copies(copies), calls(calls) {}
+        Deleter(const Deleter& other)
+            : data(other.data), copies(other.copies), calls(other.calls) {
+            ++*copies;
+        }
+        Deleter(Deleter&&) noexcept = default;
+        void operator()(void* ptr) {
+            EXPECT_EQ(data->data(), ptr);
+            ++*calls;
+        }
+        std::shared_ptr<std::string> data;
+        int* copies;
+        int* calls;
+    };
+
+    int copies = 0;
+    int calls = 0;
+    auto data = std::make_shared<std::string>("user data");
+    std::weak_ptr<std::string> weak_data = data;
+    butil::SingleIOBuf buf;
+    ASSERT_EQ(0, buf.assign_user_data(
+        &(*data)[0], data->size(), Deleter(data, &copies, &calls)));
+    EXPECT_EQ(0, copies);
+    data.reset();
+
+    butil::IOBuf shared;
+    buf.append_to(&shared);
+    buf.reset();
+    EXPECT_EQ("user data", shared.to_string());
+    EXPECT_EQ(0, calls);
+    EXPECT_FALSE(weak_data.expired());
+    shared.clear();
+    EXPECT_EQ(1, calls);
+    EXPECT_TRUE(weak_data.expired());
 }
 
 TEST_F(IOBufTest, as_input_stream_basic) {
@@ -2000,6 +2160,454 @@ static void append_as_separate_blocks(butil::IOBuf* buf,
         memcpy(p, payload.data() + i, n);
         ASSERT_EQ(0, buf->append_user_data(p, n, free));
     }
+}
+
+TEST_F(IOBufTest, cutter_fetch_contiguous_bytes_empty_and_append) {
+    butil::IOBuf buf;
+    butil::IOBufCutter cutter(&buf);
+    ASSERT_NE(nullptr, cutter.fetch_contiguous_bytes(0));
+    ASSERT_EQ(nullptr, cutter.fetch_contiguous_bytes(1));
+    ASSERT_EQ(0u, cutter.remaining_bytes());
+
+    append_as_separate_blocks(&buf, "abc", 3);
+    ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch_contiguous_bytes(3));
+    ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch1());
+    ASSERT_EQ(3u, cutter.remaining_bytes());
+    ASSERT_EQ(3u, cutter.pop_front(3));
+
+    // Append before the exhausted reference has been removed.
+    append_as_separate_blocks(&buf, "def", 3);
+    const char* next = buf.backing_block(1).data();
+    ASSERT_NE(nullptr, cutter.fetch_contiguous_bytes(0));
+    ASSERT_EQ(2u, buf.backing_block_num());
+    ASSERT_EQ(next, cutter.fetch_contiguous_bytes(3));
+    ASSERT_EQ(2u, buf.backing_block_num());
+    ASSERT_EQ(next, cutter.fetch1());
+    ASSERT_EQ(3u, cutter.remaining_bytes());
+    ASSERT_EQ(3u, cutter.pop_front(3));
+    ASSERT_NE(nullptr, cutter.fetch_contiguous_bytes(0));
+    ASSERT_EQ(nullptr, cutter.fetch_contiguous_bytes(1));
+    ASSERT_EQ(0u, cutter.remaining_bytes());
+
+    // Appending also works after the query has observed empty input.
+    append_as_separate_blocks(&buf, "ghi", 3);
+    ASSERT_EQ(buf.backing_block(1).data(), cutter.fetch_contiguous_bytes(3));
+    const char* ghi = buf.backing_block(1).data();
+    ASSERT_EQ(ghi, cutter.fetch1());
+    ASSERT_EQ(3u, cutter.remaining_bytes());
+}
+
+TEST_F(IOBufTest, cutter_fetch_contiguous_bytes_partial_and_next) {
+    butil::IOBuf buf;
+    append_as_separate_blocks(&buf, "abcdefghi", 3);
+    const butil::StringPiece blocks[] = {
+        buf.backing_block(0), buf.backing_block(1), buf.backing_block(2)
+    };
+    butil::IOBufCutter cutter(&buf);
+    for (size_t i = 0; i < arraysize(blocks); ++i) {
+        ASSERT_EQ(blocks[i].data(), cutter.fetch_contiguous_bytes(blocks[i].size()));
+        ASSERT_EQ(nullptr, cutter.fetch_contiguous_bytes(blocks[i].size() + 1));
+        ASSERT_EQ(blocks[i].data(), cutter.fetch1());
+        ASSERT_EQ(9u - i * 3, cutter.remaining_bytes());
+
+        ASSERT_EQ(1u, cutter.pop_front(1));
+        const butil::StringPiece rest(blocks[i].data() + 1, 2);
+        ASSERT_EQ(rest.data(), cutter.fetch_contiguous_bytes(1));
+        ASSERT_EQ(rest.data(), cutter.fetch_contiguous_bytes(rest.size()));
+        ASSERT_EQ(nullptr, cutter.fetch_contiguous_bytes(rest.size() + 1));
+        ASSERT_EQ(rest.data(), cutter.fetch1());
+        ASSERT_EQ(8u - i * 3, cutter.remaining_bytes());
+        std::string consumed;
+        ASSERT_EQ(2u, cutter.cutn(&consumed, 2));
+        ASSERT_EQ(rest, butil::StringPiece(consumed));
+    }
+    ASSERT_EQ(nullptr, cutter.fetch_contiguous_bytes(1));
+    ASSERT_EQ(0u, cutter.remaining_bytes());
+    ASSERT_EQ("ghi", buf.to_string());
+    ASSERT_EQ(nullptr, cutter.fetch1());
+    ASSERT_TRUE(buf.empty());
+}
+
+TEST_F(IOBufTest, cutter_fetch_empty_and_append) {
+    butil::IOBuf buf;
+    {
+        const butil::IOBufCutter cutter(&buf);
+        char aux[4] = "xyz";
+        ASSERT_EQ(aux, cutter.fetch(aux, 0));
+        ASSERT_EQ(nullptr, cutter.fetch(nullptr, 0));
+        ASSERT_EQ(nullptr, cutter.fetch(aux, 1));
+        ASSERT_STREQ("xyz", aux);
+
+        ASSERT_EQ(0, buf.append("abc"));
+        ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch(aux, 3));
+        ASSERT_EQ(nullptr, cutter.fetch(aux, 4));
+        ASSERT_STREQ("xyz", aux);
+        ASSERT_EQ(3u, cutter.remaining_bytes());
+    }
+    ASSERT_EQ("abc", buf.to_string());
+}
+
+TEST_F(IOBufTest, cutter_fetch_at_every_offset) {
+    const std::string payload = "abcdefghijkl";
+    const size_t chunk = 3;
+    for (size_t offset = 0; offset <= payload.size(); ++offset) {
+        butil::IOBuf buf;
+        append_as_separate_blocks(&buf, payload, chunk);
+        {
+            butil::IOBufCutter cutter(&buf);
+            ASSERT_EQ(offset, cutter.pop_front(offset));
+            const butil::IOBufCutter& reader = cutter;
+            const std::string underlying = buf.to_string();
+            const size_t block_count = buf.backing_block_num();
+            const size_t remaining = payload.size() - offset;
+            for (size_t n = 0; n <= remaining + 1; ++n) {
+                char aux[16];
+                memset(aux, '#', sizeof(aux));
+                const void* contiguous = reader.fetch_contiguous_bytes(n);
+                const void* data = reader.fetch(aux, n);
+                if (n == 0) {
+                    ASSERT_NE(nullptr, contiguous);
+                    ASSERT_EQ(aux, data);
+                } else if (n > remaining) {
+                    ASSERT_EQ(nullptr, contiguous);
+                    ASSERT_EQ(nullptr, data);
+                } else {
+                    ASSERT_NE(nullptr, data);
+                    ASSERT_EQ(payload.substr(offset, n),
+                              std::string(static_cast<const char*>(data), n));
+                    if (n <= chunk - offset % chunk) {
+                        const size_t index = offset - (payload.size() - buf.size());
+                        const butil::StringPiece block = buf.backing_block(index / chunk);
+                        ASSERT_EQ(block.data() + index % chunk, contiguous);
+                        ASSERT_EQ(contiguous, data);
+                    } else {
+                        ASSERT_EQ(nullptr, contiguous);
+                        ASSERT_EQ(aux, data);
+                    }
+                }
+                if (data != aux || n == 0) {
+                    ASSERT_EQ(std::string(sizeof(aux), '#'),
+                              std::string(aux, sizeof(aux)));
+                }
+                ASSERT_EQ(remaining, reader.remaining_bytes());
+                ASSERT_EQ(underlying, buf.to_string());
+                ASSERT_EQ(block_count, buf.backing_block_num());
+            }
+            std::string rest;
+            ASSERT_EQ(remaining, cutter.cutn(&rest, remaining));
+            ASSERT_EQ(payload.substr(offset), rest);
+        }
+        ASSERT_TRUE(buf.empty());
+    }
+}
+
+TEST_F(IOBufTest, cutter_append_to_cached_reference) {
+    const std::string payload = "abcdef";
+    for (size_t consumed = 0; consumed <= 3; ++consumed) {
+        butil::iobuf::remove_tls_block_chain();
+        butil::IOBuf buf;
+        ASSERT_EQ(0, buf.append("abc"));
+        {
+            butil::IOBufCutter cutter(&buf);
+            ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch1());
+            ASSERT_EQ(consumed, cutter.pop_front(consumed));
+            ASSERT_EQ(0, buf.append("def"));
+            ASSERT_EQ(1u, buf.backing_block_num());
+            const char* expected = buf.backing_block(0).data() + consumed;
+            char aux[6];
+            const size_t remaining = payload.size() - consumed;
+            EXPECT_EQ(remaining, cutter.remaining_bytes());
+            EXPECT_EQ(expected, cutter.fetch_contiguous_bytes(remaining));
+            EXPECT_EQ(nullptr, cutter.fetch_contiguous_bytes(remaining + 1));
+            EXPECT_EQ(expected, cutter.fetch(aux, remaining));
+            EXPECT_EQ(expected, cutter.fetch1());
+        }
+        EXPECT_EQ(payload.substr(consumed), buf.to_string());
+    }
+}
+
+TEST_F(IOBufTest, cutter_destroyed_immediately_after_append) {
+    const std::string payload = "abcdef";
+    for (size_t consumed = 0; consumed <= 3; ++consumed) {
+        butil::iobuf::remove_tls_block_chain();
+        butil::IOBuf buf;
+        ASSERT_EQ(0, buf.append("abc"));
+        {
+            butil::IOBufCutter cutter(&buf);
+            ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch1());
+            ASSERT_EQ(consumed, cutter.pop_front(consumed));
+            ASSERT_EQ(0, buf.append("def"));
+            ASSERT_EQ(1u, buf.backing_block_num());
+        }
+        EXPECT_EQ(payload.substr(consumed), buf.to_string());
+    }
+}
+
+TEST_F(IOBufTest, cutter_copy_to_first_read_after_append) {
+    butil::iobuf::remove_tls_block_chain();
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append("abc"));
+    butil::IOBufCutter cutter(&buf);
+    ASSERT_EQ(1u, cutter.pop_front(1));
+    ASSERT_EQ(0, buf.append("def"));
+    ASSERT_EQ(1u, buf.backing_block_num());
+
+    char aux[4];
+    ASSERT_EQ(sizeof(aux), cutter.copy_to(aux, sizeof(aux)));
+    EXPECT_EQ("bcde", std::string(aux, sizeof(aux)));
+}
+
+TEST_F(IOBufTest, cutter_concurrent_fetch_across_blocks) {
+    butil::IOBuf buf;
+    append_as_separate_blocks(&buf, "abcd", 2);
+    butil::IOBufCutter cutter(&buf);
+    ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch1());
+    const butil::IOBufCutter& reader = cutter;
+    const char* first = buf.backing_block(0).data();
+    const auto read = [&reader, first]() {
+        char aux[4];
+        EXPECT_EQ(first, reader.fetch_contiguous_bytes(2));
+        EXPECT_EQ(nullptr, reader.fetch_contiguous_bytes(sizeof(aux)));
+        ASSERT_EQ(aux, reader.fetch(aux, sizeof(aux)));
+        EXPECT_EQ("abcd", std::string(aux, sizeof(aux)));
+    };
+    std::thread other_reader(read);
+    read();
+    other_reader.join();
+}
+
+TEST_F(IOBufTest, cutter_copy_and_cut_after_append) {
+    butil::iobuf::remove_tls_block_chain();
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append("abc"));
+    butil::IOBufCutter cutter(&buf);
+    ASSERT_EQ(1u, cutter.pop_front(1));
+    ASSERT_EQ(0, buf.append("def"));
+    append_as_separate_blocks(&buf, "gh", 2);
+    ASSERT_EQ(2u, buf.backing_block_num());
+    char aux[7];
+    ASSERT_EQ(aux, cutter.fetch(aux, sizeof(aux)));
+    EXPECT_EQ("bcdefgh", std::string(aux, sizeof(aux)));
+    ASSERT_EQ(4u, cutter.copy_to(aux, 4));
+    EXPECT_EQ("bcde", std::string(aux, 4));
+    ASSERT_EQ(7u, cutter.copy_to(aux, sizeof(aux)));
+    EXPECT_EQ("bcdefgh", std::string(aux, sizeof(aux)));
+    butil::IOBuf out;
+    ASSERT_EQ(4u, cutter.cutn(&out, 4));
+    EXPECT_EQ("bcde", out.to_string());
+    ASSERT_EQ(3u, cutter.cutn(aux, 3));
+    EXPECT_EQ("fgh", std::string(aux, 3));
+}
+
+TEST_F(IOBufTest, cutter_cutn_across_cached_end_after_append) {
+    const std::string unread = "bcdefgh";
+    for (size_t n : {1u, 4u, 6u, 9u}) {
+        butil::iobuf::remove_tls_block_chain();
+        butil::IOBuf buf;
+        ASSERT_EQ(0, buf.append("xabc"));
+        ASSERT_EQ(1u, buf.pop_front(1));
+        const size_t cut = std::min(n, unread.size());
+        {
+            butil::IOBufCutter cutter(&buf);
+            ASSERT_EQ(1u, cutter.pop_front(1));
+            const char* begin = buf.backing_block(0).data() + 1;
+            ASSERT_EQ(0, buf.append("def"));
+            ASSERT_EQ(1u, buf.backing_block_num());
+            append_as_separate_blocks(&buf, "gh", 2);
+            butil::IOBuf out;
+            ASSERT_EQ(cut, cutter.cutn(&out, n));
+            EXPECT_EQ(unread.substr(0, cut), out.to_string());
+            EXPECT_EQ(begin, out.backing_block(0).data());
+        }
+        EXPECT_EQ(unread.substr(cut), buf.to_string());
+    }
+}
+
+TEST_F(IOBufTest, cutter_cutn_to_bytes_after_append) {
+    butil::iobuf::remove_tls_block_chain();
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append("abcd"));
+    butil::IOBufCutter cutter(&buf);
+    ASSERT_EQ(1u, cutter.pop_front(1));
+    ASSERT_EQ(0, buf.append("efg"));
+    ASSERT_EQ(1u, buf.backing_block_num());
+
+    char out[] = "######";
+    ASSERT_EQ(1u, cutter.cutn(out, 1));
+    EXPECT_STREQ("b#####", out);
+    EXPECT_EQ(5u, cutter.remaining_bytes());
+    ASSERT_EQ(4u, cutter.cutn(out, 4));
+    EXPECT_STREQ("cdef##", out);
+
+    append_as_separate_blocks(&buf, "hi", 2);
+    ASSERT_EQ(3u, cutter.cutn(out, 6));
+    EXPECT_STREQ("ghif##", out);
+    EXPECT_EQ(0u, cutter.remaining_bytes());
+}
+
+TEST_F(IOBufTest, cutter_pop_across_cached_end_after_append) {
+    butil::iobuf::remove_tls_block_chain();
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append("abc"));
+    {
+        butil::IOBufCutter cutter(&buf);
+        ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch1());
+        ASSERT_EQ(0, buf.append("def"));
+        ASSERT_EQ(1u, buf.backing_block_num());
+        ASSERT_EQ(4u, cutter.pop_front(4));
+        ASSERT_EQ(buf.backing_block(0).data() + 4, cutter.fetch1());
+        ASSERT_EQ(2u, cutter.pop_front(2));
+        ASSERT_EQ(0, buf.append("ghi"));
+        ASSERT_EQ(1u, buf.backing_block_num());
+        char aux[3];
+        EXPECT_EQ(buf.backing_block(0).data() + 6, cutter.fetch(aux, sizeof(aux)));
+    }
+    EXPECT_EQ("ghi", buf.to_string());
+}
+
+#if SIZE_MAX > UINT32_MAX
+// Reserve virtual memory. Only pages accessed by the tests need backing RAM.
+static void append_mapped_block(butil::IOBuf* buf, size_t block_size) {
+    void* data = mmap(nullptr, block_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, data);
+    ASSERT_EQ(0, buf->append_user_data(data, block_size, [block_size](void* p) {
+        munmap(p, block_size);
+    }));
+}
+
+TEST_F(IOBufTest, cutter_preserves_more_than_four_gib) {
+    const size_t block_size = (size_t{1} << 31) + 1;
+    butil::IOBuf block;
+    ASSERT_NO_FATAL_FAILURE(append_mapped_block(&block, block_size));
+    butil::IOBuf buf = block;
+    ASSERT_EQ(1u, buf.pop_back(1));
+    buf.append(block);
+    const size_t four_gib = size_t{1} << 32;
+    ASSERT_EQ(four_gib + 1, buf.size());
+    {
+        butil::IOBufCutter cutter(&buf);
+        ASSERT_EQ(1u, cutter.pop_front(1));
+    }
+    ASSERT_EQ(four_gib, buf.size());
+    ASSERT_EQ(0, buf.append("x"));
+    ASSERT_EQ(3u, buf.backing_block_num());
+    EXPECT_EQ(four_gib + 1, buf.size());
+}
+
+TEST_F(IOBufTest, source_remains_readable_after_deep_cut) {
+    const size_t cut_size = size_t{1} << 31;
+    const size_t block_size = cut_size + 1;
+    butil::IOBuf block;
+    ASSERT_NO_FATAL_FAILURE(append_mapped_block(&block, block_size));
+    char* data = block._front_ref().block->data;
+    data[0] = 'a';
+    data[cut_size] = 'z';
+
+    butil::IOBuf buf = block;
+    buf.append(block);
+    butil::IOBuf prefix;
+    ASSERT_EQ(cut_size, buf.cutn(&prefix, cut_size));
+    ASSERT_EQ(cut_size, prefix.size());
+    ASSERT_TRUE(buf._small());
+    ASSERT_EQ(cut_size, buf._front_ref().offset);
+    ASSERT_EQ(block_size + 1, buf.size());
+    char boundary[2];
+    ASSERT_EQ(2u, buf.copy_to(boundary, sizeof(boundary)));
+    EXPECT_EQ("za", std::string(boundary, sizeof(boundary)));
+
+    butil::IOBuf tail = buf;
+    append_as_separate_blocks(&tail, "x", 1);
+    ASSERT_FALSE(tail._small());
+    ASSERT_EQ(1u, tail.pop_back(1));
+    ASSERT_TRUE(tail._small());
+    ASSERT_EQ(block_size, tail.pop_back(block_size));
+    EXPECT_EQ("z", tail.to_string());
+    ASSERT_EQ(1u, buf.pop_front(1));
+    ASSERT_EQ(block_size, buf.size());
+    append_as_separate_blocks(&buf, "end", 3);
+    ASSERT_EQ(block_size, buf.pop_front(block_size));
+    EXPECT_EQ("end", buf.to_string());
+}
+
+TEST_F(IOBufTest, single_iobuf_rejects_unrepresentable_block_size) {
+    butil::IOBuf block;
+    ASSERT_NO_FATAL_FAILURE(append_mapped_block(&block, size_t{1} << 31));
+    butil::IOBuf buf = block;
+    buf.append(block);
+    ASSERT_EQ(size_t{1} << 32, buf.size());
+
+    butil::SingleIOBuf single;
+    ASSERT_TRUE(single.assign(buf, 1));
+    const void* begin = single.get_begin();
+    const uint32_t max_payload = UINT32_MAX - sizeof(butil::IOBuf::Block);
+    ASSERT_EQ(nullptr, single.allocate(max_payload + 1));
+    ASSERT_FALSE(single.assign(buf, UINT32_MAX));
+    EXPECT_EQ(1u, single.get_length());
+    EXPECT_EQ(begin, single.get_begin());
+}
+#endif
+
+TEST_F(IOBufTest, cutter_partial_front_updates_total_size) {
+    butil::IOBuf buf;
+    append_as_separate_blocks(&buf, "abcdef", 2);
+    {
+        butil::IOBufCutter cutter(&buf);
+        ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch_contiguous_bytes(2));
+        ASSERT_EQ(1u, cutter.pop_front(1));
+    }
+    EXPECT_EQ(5u, buf.size());
+    butil::IOBufCutter cutter(&buf);
+    ASSERT_EQ(buf.backing_block(0).data(), cutter.fetch1());
+    EXPECT_EQ(5u, cutter.remaining_bytes());
+    char aux[] = "######";
+    EXPECT_EQ(nullptr, cutter.fetch(aux, 6));
+    EXPECT_STREQ("######", aux);
+    EXPECT_EQ(aux, cutter.fetch(aux, 5));
+    EXPECT_STREQ("bcdef#", aux);
+}
+
+TEST_F(IOBufTest, cutter_skips_empty_references) {
+    butil::IOBuf buf;
+    const const_iovec empty = { "", 0 };
+    ASSERT_EQ(0, buf.appendv(&empty, 1));
+    append_as_separate_blocks(&buf, "abc", 3);
+    ASSERT_EQ(0, buf.appendv(&empty, 1));
+    append_as_separate_blocks(&buf, "def", 3);
+    ASSERT_EQ(4u, buf.backing_block_num());
+    const char* abc = buf.backing_block(1).data();
+    const char* def = buf.backing_block(3).data();
+    butil::IOBufCutter cutter(&buf);
+    char aux[] = "###";
+    EXPECT_EQ(abc, cutter.fetch(aux, 3));
+    EXPECT_EQ(4u, buf.backing_block_num());
+    EXPECT_EQ(abc, cutter.fetch_contiguous_bytes(3));
+    EXPECT_EQ(4u, buf.backing_block_num());
+    ASSERT_EQ(3u, cutter.pop_front(3));
+    EXPECT_EQ(def, cutter.fetch(aux, 3));
+    EXPECT_STREQ("###", aux);
+    EXPECT_EQ(def, cutter.fetch_contiguous_bytes(3));
+    EXPECT_EQ(3u, buf.backing_block_num());
+    EXPECT_EQ(def, cutter.fetch1());
+}
+
+TEST_F(IOBufTest, cutter_fetch_across_null_empty_reference) {
+    butil::SingleIOBuf empty;
+    ASSERT_EQ(0, empty.assign_user_data(nullptr, 0, nullptr));
+    butil::IOBuf buf;
+    append_as_separate_blocks(&buf, "ab", 2);
+    empty.append_to(&buf);
+    append_as_separate_blocks(&buf, "cd", 2);
+    ASSERT_EQ(3u, buf.backing_block_num());
+
+    butil::IOBufCutter cutter(&buf);
+    char aux[4];
+    ASSERT_EQ(aux, cutter.fetch(aux, sizeof(aux)));
+    EXPECT_EQ("abcd", std::string(aux, sizeof(aux)));
+    EXPECT_EQ(4u, cutter.remaining_bytes());
+    ASSERT_EQ(1u, cutter.pop_front(1));
+    ASSERT_EQ(3u, cutter.copy_to(aux, 3));
+    EXPECT_EQ("bcd", std::string(aux, 3));
 }
 
 TEST_F(IOBufTest, as_input_stream_multi_block_read) {

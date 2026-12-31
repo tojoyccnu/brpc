@@ -23,6 +23,7 @@
 #include <deque>                               // std::deque
 #include <set>                                 // std::set
 #include "butil/atomicops.h"                    // butil::atomic
+#include "butil/containers/optional.h"          // butil::optional
 #include "bthread/types.h"                      // bthread_id_t
 #include "butil/iobuf.h"                        // butil::IOBuf, IOPortal
 #include "butil/macros.h"                       // DISALLOW_COPY_AND_ASSIGN
@@ -43,6 +44,7 @@
 #include "brpc/versioned_ref_with_id.h"
 #include "brpc/health_check_option.h"
 #include "brpc/socket_mode.h"
+#include "brpc/input_messenger_processor.h"  // InputMessengerProcessor
 
 namespace brpc {
 namespace policy {
@@ -55,18 +57,35 @@ class ChannelBalancer;
 }
 namespace rdma {
 class RdmaEndpoint;
-class RdmaConnect;
-class RdmaHandshakeClientV2;
-class RdmaHandshakeServerV2;
-class RdmaHandshakeClientV3;
-class RdmaHandshakeServerV3;
+class SrqConnection;
+class RqConnection;
 }
 
+namespace urma {
+class UrmaEndpoint;
+class UrmaConnect;
+class UrmaHandshakeClientV2;
+class UrmaHandshakeServerV2;
+class UrmaHandshakeClientV3;
+class UrmaHandshakeServerV3;
+}
+
+namespace ubring {
+    class UBShmEndpoint;
+}
 class Socket;
+namespace handshake {
+class SocketHandshakeIO;
+ParseResult ParseFallbackHandshake(butil::IOBuf*, Socket*);
+}
 class AuthContext;
 class EventDispatcher;
 class Stream;
 class Transport;
+class AdapterTransport;
+
+// Set SO_SNDBUF/SO_RCVBUF according to socket_*_buffer_size flags.
+void SetSocketBufferOptions(int fd);
 
 // A special closure for processing the about-to-recycle socket. Socket does
 // not delete SocketUser, if you want, `delete this' at the end of
@@ -74,6 +93,9 @@ class Transport;
 class SocketUser {
 public:
     virtual ~SocketUser() {}
+
+    // Called after the Socket has closed its fd (fd() == -1) and released
+    // its internal resources, just before it is recycled.
     virtual void BeforeRecycle(Socket*) {}
 
     // Will be periodically called in a dedicated thread to check the
@@ -256,6 +278,9 @@ struct SocketOptions {
     // user->BeforeRecycle() before recycling.
     int fd{-1};
     butil::EndPoint remote_side;
+    // Client source address. For IPv4/IPv6, the port is ignored for binding
+    // and the OS allocates a source port. IPv4 IP_ANY disables explicit binding.
+    // Unix-domain addresses are preserved, including their paths.
     butil::EndPoint local_side;
     std::string device_name;
     // If `connect_on_create' is true and `fd' is less than 0,
@@ -264,19 +289,19 @@ struct SocketOptions {
     // Default: false, means that a connection will be established
     // on first write.
     bool connect_on_create{false};
-    // Default: NULL, means no timeout.
-    const timespec* connect_abstime{NULL};
-    SocketUser* user{NULL};
+    // Default: nullptr, means no timeout.
+    const timespec* connect_abstime{nullptr};
+    SocketUser* user{nullptr};
     // When *edge-triggered* events happen on the file descriptor, callback
     // `on_edge_triggered_events' will be called. Inside the callback, user
     // shall read fd() in non-blocking mode until all data has been read
     // or EAGAIN is met, otherwise the callback will not be called again
     // until new data arrives. The callback will not be called from more than
     // one thread at any time.
-    void (*on_edge_triggered_events)(Socket*){NULL};
+    void (*on_edge_triggered_events)(Socket*){nullptr};
     // Indicates that this socket requires an edge-triggered event handler even
-    // if `on_edge_triggered_events` is left as NULL by the caller. When this
-    // flag is true and `on_edge_triggered_events` is NULL, the underlying
+    // if `on_edge_triggered_events` is left as nullptr by the caller. When this
+    // flag is true and `on_edge_triggered_events` is nullptr, the underlying
     // transport-specific implementation (e.g. a transport subclass) is allowed
     // to install a suitable default `on_edge_triggered_events` callback on
     // behalf of the user. Typical usage is by transports/protocols that rely
@@ -288,15 +313,15 @@ struct SocketOptions {
     bool force_ssl{false};
     std::shared_ptr<SocketSSLContext> initial_ssl_ctx;
     SocketMode socket_mode{SOCKET_MODE_TCP};
-    bthread_keytable_pool_t* keytable_pool{NULL};
-    SocketConnection* conn{NULL};
+    bthread_keytable_pool_t* keytable_pool{nullptr};
+    SocketConnection* conn{nullptr};
     std::shared_ptr<AppConnect> app_connect;
     // The created socket will set parsing_context with this value.
-    Destroyable* initial_parsing_context{NULL};
+    Destroyable* initial_parsing_context{nullptr};
 
     // Socket keepalive related options.
     // Refer to `SocketKeepaliveOptions' for details.
-    std::shared_ptr<SocketKeepaliveOptions> keepalive_options;
+    butil::optional<SocketKeepaliveOptions> keepalive_options;
     // https://github.com/apache/brpc/issues/1154
     // https://github.com/grpc/grpc/pull/16419/files
     // Only linux supports TCP_USER_TIMEOUT.
@@ -311,6 +336,7 @@ struct SocketOptions {
 class BAIDU_CACHELINE_ALIGNMENT/*note*/ Socket : public VersionedRefWithId<Socket> {
 friend class EventDispatcher;
 friend class InputMessenger;
+friend class InputMessengerProcessor;
 friend class Acceptor;
 friend class ConnectionsService;
 friend class SocketUser;
@@ -320,11 +346,16 @@ friend class policy::ConsistentHashingLoadBalancer;
 friend class policy::RtmpContext;
 friend class schan::ChannelBalancer;
 friend class rdma::RdmaEndpoint;
-friend class rdma::RdmaConnect;
-friend class rdma::RdmaHandshakeClientV2;
-friend class rdma::RdmaHandshakeServerV2;
-friend class rdma::RdmaHandshakeClientV3;
-friend class rdma::RdmaHandshakeServerV3;
+friend class rdma::SrqConnection;
+friend class rdma::RqConnection;
+friend class ubring::UBShmEndpoint;
+friend class UBShmTransport;
+friend class urma::UrmaEndpoint;
+friend class urma::UrmaConnect;
+friend class urma::UrmaHandshakeClientV2;
+friend class urma::UrmaHandshakeServerV2;
+friend class urma::UrmaHandshakeClientV3;
+friend class urma::UrmaHandshakeServerV3;
 friend class HealthCheckTask;
 friend class OnAppHealthCheckDone;
 friend class HealthCheckManager;
@@ -333,8 +364,12 @@ friend class VersionedRefWithId<Socket>;
 friend class IOEvent<Socket>;
 friend void DereferenceSocket(Socket*);
 friend class Transport;
+friend class AdapterTransport;
+friend class handshake::SocketHandshakeIO;
+friend ParseResult handshake::ParseFallbackHandshake(butil::IOBuf*, Socket*);
 friend class TcpTransport;
 friend class RdmaTransport;
+friend class UrmaTransport;
 friend class TransportFactory;
     class SharedPart;
     struct WriteRequest;
@@ -344,7 +379,8 @@ public:
     // NOTE: User cannot create Socket from constructor. Use Create()
     // instead. It's public just because of requirement of ResourcePool.
     explicit Socket(Forbidden);
-    ~Socket() override;
+    DISALLOW_COPY_AND_ASSIGN(Socket);
+    ~Socket();
 
     // Write `msg' into this Socket and clear it. The `msg' should be an
     // intact request or response. To prevent messages from interleaving
@@ -374,8 +410,8 @@ public:
         bool notify_on_success;
 
         // If no connection exists, a connection will be established to
-        // remote_side() regarding deadline `abstime'. NULL means no timeout.
-        // Default: NULL
+        // remote_side() regarding deadline `abstime'. nullptr means no timeout.
+        // Default: nullptr
         const timespec* abstime;
 
         // Will be queued to implement positional correspondence with responses
@@ -410,7 +446,7 @@ public:
         WriteOptions()
             : id_wait(INVALID_BTHREAD_ID)
             , notify_on_success(false)
-            , abstime(NULL)
+            , abstime(nullptr)
             , pipelined_count(0)
             , auth_flags(0)
             , ignore_eovercrowded(false)
@@ -419,16 +455,21 @@ public:
     };
 
     // True if write of socket is shutdown.
-    bool IsWriteShutdown() const { return _is_write_shutdown; }
+    bool IsWriteShutdown() const {
+        return _is_write_shutdown.load(butil::memory_order_relaxed);
+    }
 
-    int Write(butil::IOBuf *msg, const WriteOptions* options = NULL);
+    int Write(butil::IOBuf *msg, const WriteOptions* options = nullptr);
 
     // Write an user-defined message. `msg' is released when Write() is
     // successful and *may* remain unchanged otherwise.
-    int Write(SocketMessagePtr<>& msg, const WriteOptions* options = NULL);
+    int Write(SocketMessagePtr<>& msg, const WriteOptions* options = nullptr);
 
     // The file descriptor
     int fd() const { return _fd.load(butil::memory_order_relaxed); }
+
+    // The file descriptor version, used to avoid ABA problem.
+    uint64_t fd_version() const { return _fd_version.load(butil::memory_order_relaxed); }
 
     // ip/port of the local end of the connection
     butil::EndPoint local_side() const { return _local_side; }
@@ -458,6 +499,13 @@ public:
     // `user' parameter passed to Create().
     SocketUser* user() const { return _user; }
 
+    // Attach the SocketUser after creation. Only safe before the SocketId
+    // is published to other threads (e.g. right after a successful
+    // Create+Address). Callers creating a socket with a null user and
+    // attaching it here get a single cleanup rule: creation failures never
+    // run SocketUser::BeforeRecycle, so the call site disposes the user.
+    void set_user(SocketUser* user) { _user = user; }
+
     // `conn' parameter passed to Create()
     void set_conn(SocketConnection* conn) { _conn = conn; }
     SocketConnection* conn() const { return _conn; }
@@ -468,8 +516,8 @@ public:
     Destroyable* release_parsing_context();
     Destroyable* parsing_context() const
     { return _parsing_context.load(butil::memory_order_consume); }
-    // Try to set _parsing_context to *ctx when _parsing_context is NULL.
-    // If _parsing_context is NULL, the set is successful and true is returned.
+    // Try to set _parsing_context to *ctx when _parsing_context is nullptr.
+    // If _parsing_context is nullptr, the set is successful and true is returned.
     // Otherwise, *ctx is Destroy()-ed and replaced with the value of
     // _parsing_context, and false is returned. This process is thread-safe.
     template <typename T> bool initialize_parsing_context(T** ctx);
@@ -482,8 +530,13 @@ public:
     // Returns 0 on success, -1 otherwise.
     static int Create(const SocketOptions& options, SocketId* id);
 
+    // On success, transfer the creation reference to `ptr' even if the
+    // Socket has already failed.
+    static int Create(const SocketOptions& options, SocketId* id,
+                      SocketUniquePtr* ptr);
+
     // Mark this Socket or the Socket associated with `id' as failed.
-    // Any later Address() of the identifier shall return NULL unless the
+    // Any later Address() of the identifier shall return nullptr unless the
     // Socket was revivied by StartHealthCheck. The Socket is NOT recycled
     // after calling this function, instead it will be recycled when no one
     // references it. Internal fields of the Socket are still accessible
@@ -539,10 +592,14 @@ public:
     // Return 0 on success, error code on failure.
     int FightAuthentication(int* auth_error);
 
-    // Set the authentication result and signal all the waiters.
-    // This function can only be called after a successfule
-    // `FightAuthentication', otherwise it's regarded as an error
+    // Publish the authentication result and wake all waiters. A nonzero
+    // error_code also fails the socket before the waiters are woken.
+    // Only the winner of FightAuthentication() may call this method.
     void SetAuthentication(int error_code);
+
+    // Returns true iff authentication over this socket has completed
+    // successfully, i.e. `SetAuthentication(0)' was called.
+    bool IsAuthenticated() const;
 
     // Since some protocols are not able to store correlation id in their
     // headers (such as nova-pbrpc, http), we have to store it here. Note
@@ -559,8 +616,12 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) {
+        _preferred_index.store(index, butil::memory_order_relaxed);
+    }
+    int preferred_index() const {
+        return _preferred_index.load(butil::memory_order_relaxed);
+    }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -591,6 +652,9 @@ public:
     // True if this socket was created by Connect.
     bool CreatedByConnect() const;
 
+    // The socket mode decided at creation.
+    SocketMode socket_mode() const { return _socket_mode; }
+
     // Get an UNUSED socket connecting to the same place as this socket
     // from the SocketPool of this socket.
     int GetPooledSocket(SocketUniquePtr* pooled_socket);
@@ -614,7 +678,7 @@ public:
     // Get and persist a socket connecting to the same place as this socket.
     // If an agent socket was already created and persisted, it's returned
     // directly (provided other constraints are satisfied)
-    // If `checkfn' is not NULL, and the checking result on the socket that
+    // If `checkfn' is not nullptr, and the checking result on the socket that
     // would be returned is false, the socket is abandoned and the getting
     // process is restarted.
     // For example, http2 connections may run out of stream_id after long time
@@ -641,6 +705,21 @@ public:
     void fail_me_at_server_stop() { _fail_me_at_server_stop = true; }
     bool shall_fail_me_at_server_stop() const { return _fail_me_at_server_stop; }
 
+    // Track references held by deferred responses waiting for peer activity
+    // (such as HTTP/2 WINDOW_UPDATE). Unlike fail_me_at_server_stop(), these
+    // references are allowed to drain gracefully on Server.Stop(), but must
+    // trigger SetFailed() when the socket becomes idle so NotifyOnFailed()
+    // callbacks can clean up buffered state and release the socket.
+    void AddIdleFailRef() {
+        _idle_fail_ref_count.fetch_add(1, butil::memory_order_relaxed);
+    }
+    void ReleaseIdleFailRef() {
+        _idle_fail_ref_count.fetch_sub(1, butil::memory_order_relaxed);
+    }
+    bool shall_fail_me_at_idle_timeout() const {
+        return _idle_fail_ref_count.load(butil::memory_order_relaxed) > 0;
+    }
+
     // Tag the socket so that the response coming back from socket will be
     // parsed progressively. For example: in HTTP, the RPC may end w/o reading
     // the body part fully.
@@ -663,7 +742,7 @@ public:
     }
 
     // Returns true if the remote side is overcrowded.
-    bool is_overcrowded() const { return _overcrowded; }
+    bool is_overcrowded() const;
 
     bthread_keytable_pool_t* keytable_pool() const { return _keytable_pool; }
 
@@ -671,10 +750,12 @@ public:
     HttpMethod http_request_method() const { return _http_request_method; }
 
 private:
-    DISALLOW_COPY_AND_ASSIGN(Socket);
-
     int ConductError(bthread_id_t);
     int StartWrite(WriteRequest*, const WriteOptions&);
+
+    void SetWriteShutdown(bool shutdown) {
+        _is_write_shutdown.store(shutdown, butil::memory_order_relaxed);
+    }
 
     // Create a Socket according to `options', put the identifier into `id'.
     // Returns 0 on success, -1 otherwise.
@@ -694,7 +775,10 @@ private:
     // reference on created.
     void HoldHCRelatedRef();
 
-    static int Status(SocketId, int32_t* nref = NULL);  // for unit-test.
+    // Copy connection configuration for pooled and short sockets.
+    SocketOptions GetSubSocketOptions() const;
+
+    static int Status(SocketId, int32_t* nref = nullptr);  // for unit-test.
 
     // Perform SSL handshake after TCP connection has been established.
     // Create SSL session inside and block (in bthread) until handshake
@@ -703,11 +787,24 @@ private:
     // Returns 0 on success, -1 otherwise
     int SSLHandshake(int fd, bool server_mode);
 
+    // The input stream carried by `_fd`.
+    InputMessengerProcessor& fd_input_processor() { return _fd_input_processor; }
+    void set_parsing_stream_type(InputMessengerProcessor::StreamType type) {
+        _parsing_stream_type.store(type, butil::memory_order_relaxed);
+    }
+
+    // Which of this Socket's input streams the parse callbacks running right
+    // now were called for, STREAM_NONE while none are. Only meaningful with a
+    // parse callback on the stack.
+    InputMessengerProcessor::StreamType parsing_stream_type() const {
+        return _parsing_stream_type.load(butil::memory_order_relaxed);
+    }
+
     // Based upon whether the underlying channel is using SSL (if
     // SSLState is SSL_UNKNOWN, try to detect at first), read data
-    // using the corresponding method into `_read_buf'. Returns read
+    // using the corresponding method into `read_buf`. Returns read
     // bytes on success, 0 on EOF, -1 otherwise and errno is set
-    ssize_t DoRead(size_t size_hint);
+    ssize_t DoRead(butil::IOPortal* read_buf, size_t size_hint);
 
     // Based upon whether the underlying channel is using SSL, write
     // `req' using the corresponding method. Returns written bytes on
@@ -718,19 +815,23 @@ private:
     // true, EPOLLIN event will also be included and EPOLL_CTL_MOD will
     // be used instead of EPOLL_CTL_ADD. Note that spurious wakeups may
     // occur when this function returns, so make sure to check whether fd
-    // is writable or not even when it returns 0
-    int WaitEpollOut(int fd, bool pollin, const timespec* abstime);
+    // is writable or not even when it returns 0. If `check_failed' is true,
+    // SetFailed() cancels the wait with ECANCELED, including failures that
+    // precede the wait. Leave it false for health checks on failed sockets.
+    int WaitEpollOut(int fd, bool pollin, const timespec* abstime, bool check_failed);
 
     // [Not thread-safe] Establish a tcp connection to `remote_side()'
-    // If `on_connect' is NULL, this function blocks current thread
+    // If `on_connect' is nullptr, this function blocks current thread
     // until connected/timeout. Otherwise, it returns immediately after
     // starting a connection request and `on_connect' will be called
     // when connecting completes (whether it succeeds or not)
     // Returns the socket fd on success, -1 otherwise
     int DoConnect(const timespec* abstime,
                   int (*on_connect)(int fd, int err, void* data), void* data);
+    // `check_failed' only applies to synchronous connects (on_connect == nullptr).
     int Connect(const timespec* abstime,
-                int (*on_connect)(int fd, int err, void* data), void* data);
+                int (*on_connect)(int fd, int err, void* data), void* data,
+                bool check_failed = false);
 
     int CheckConnected(int sockfd);
 
@@ -839,13 +940,23 @@ private:
     // [ Set in ResetFileDescriptor ]
     butil::atomic<int> _fd;  // -1 when not connected.
     int _tos;                // Type of service which is actually only 8bits.
-    int64_t _reset_fd_real_us; // When _fd was reset, in microseconds.
+    butil::atomic<int64_t> _reset_fd_real_us;      // Wall-clock us when _fd was reset.
+    butil::atomic<int64_t> _reset_fd_monotonic_us; // Monotonic us when _fd was reset.
+    // ABA/version counter; written on fd reset and read via fd_version() from
+    // other threads, so use relaxed atomics to avoid a data race.
+    butil::atomic<uint64_t> _fd_version;
 
     // Address of peer. Initialized by SocketOptions.remote_side.
     butil::EndPoint _remote_side;
 
-    // Address of self. Initialized in ResetFileDescriptor().
+    // Runtime local endpoint. Updated in ResetFileDescriptor() and cleared
+    // in WaitAndReset().
     butil::EndPoint _local_side;
+
+    // Client binding address from SocketOptions.local_side, preserved across
+    // health-check/revive. IPv4/IPv6 network ports are normalized to 0;
+    // Unix-domain addresses and extended endpoint type tags are preserved.
+    butil::EndPoint _bind_local_side;
 
     // The device name of the client's network adapter.
     std::string _device_name;
@@ -866,29 +977,40 @@ private:
     // Initialized by SocketOptions.app_connect.
     std::shared_ptr<AppConnect> _app_connect;
 
+    // Absolute CLOCK_REALTIME deadline for the current connection attempt,
+    // including transport handshakes/reconnects. -1 means no deadline.
+    int64_t _connect_deadline_us;
+
     IOEvent<Socket> _io_event;
 
-    // last chosen index of the protocol as a heuristic value to avoid
+    // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index;
 
     // Number of HC since the last SetFailed() was called. Set to 0 when the
     // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()
     int _hc_count;
 
-    // Size of current incomplete message, set to 0 on complete.
-    uint32_t _last_msg_size;
-    // Average message size of last #MSG_SIZE_WINDOW messages (roughly)
-    uint32_t _avg_msg_size;
-
-    // Storing data read from `_fd' but cut-off yet.
-    butil::IOPortal _read_buf;
+    // The input stream carried by `_fd`, holding the data read from it but not cut off
+    // yet. Only the bthread draining the fd (InputMessenger:: OnNewMessages) may touch
+    // it, see InputMessengerProcessor.
+    InputMessengerProcessor _fd_input_processor;
 
     // Set with cpuwide_time_us() at last read operation
     butil::atomic<int64_t> _last_readtime_us;
 
     // Saved context for parsing, reset before trying other protocols.
     butil::atomic<Destroyable*> _parsing_context;
+    // DebugSocket() describes _parsing_context outside the bthread parsing
+    // messages, which may reset or release the context at the same time.
+    // Both hold this mutex, so that the context is not destroyed while
+    // being described. Describe() runs under the mutex and must not reset
+    // the parsing context of the socket. initialize_parsing_context() does
+    // not need it: it never destroys a context set in the socket.
+    butil::Mutex _parsing_context_mutex;
+
+    // The stream whose data the handlers are currently cutting.
+    butil::atomic<InputMessengerProcessor::StreamType> _parsing_stream_type;
 
     // Saving the correlation_id of RPC on protocols that cannot put
     // correlation_id on-wire and do not send multiple requests on one
@@ -933,18 +1055,18 @@ private:
     SSL* _ssl_session;               // owner
     std::shared_ptr<SocketSSLContext> _ssl_ctx;
 
-    // Should use SOCKET_MODE_RDMA or SOCKET_MODE_TCP or Other, default is SOCKET_MODE_TCP Transport
+    // Requested transport for this connection.
     SocketMode _socket_mode;
+    // The top-level AdapterTransport, which selects TCP or the requested
+    // accelerated Transport.
     std::unique_ptr<Transport> _transport;
 
     // Pass from controller, for progressive reading.
     ConnectionType _connection_type_for_progressive_read;
     butil::atomic<bool> _controller_released_socket;
 
-    // True if the socket is too full to write.
-    volatile bool _overcrowded;
-
     bool _fail_me_at_server_stop;
+    butil::atomic<int32_t> _idle_fail_ref_count;
 
     // Set by SetLogOff
     butil::atomic<bool> _logoff_flag;
@@ -975,7 +1097,7 @@ private:
     // Storing data that are not flushed into `fd' yet.
     butil::atomic<WriteRequest*> _write_head;
 
-    bool _is_write_shutdown;
+    butil::atomic<bool> _is_write_shutdown;
 
     butil::Mutex _stream_mutex;
     std::set<StreamId> *_stream_set;
@@ -985,8 +1107,8 @@ private:
 
     // Socket keepalive related options.
     // Refer to `SocketKeepaliveOptions' for details.
-    // non-NULL means that keepalive is on.
-    std::shared_ptr<SocketKeepaliveOptions> _keepalive_options;
+    // An engaged value means that keepalive is on.
+    butil::optional<SocketKeepaliveOptions> _keepalive_options;
 
     // Only linux supports TCP_USER_TIMEOUT.
     // When the value is greater than 0, it specifies the maximum

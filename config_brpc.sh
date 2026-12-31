@@ -54,17 +54,24 @@ else
     LDD=ldd
 fi
 
-TEMP=`getopt -o v: --long headers:,libs:,cc:,cxx:,with-glog,with-thrift,with-rdma,with-mesalink,with-bthread-tracer,with-debug-bthread-sche-safety,with-debug-lock,with-asan,nodebugsymbols,werror -n 'config_brpc' -- "$@"`
+TEMP=`getopt -o v: --long headers:,libs:,cc:,cxx:,with-glog,with-thrift,with-flatbuffers,with-google-crc32c,with-rdma,with-urma,with-urma-mock,without-urma-mock,with-mesalink,with-bthread-tracer,with-debug-bthread-sche-safety,with-debug-lock,with-asan,with-riscv-zvbc,with-riscv-zbc,with-cpu-frequency,nodebugsymbols,werror -n 'config_brpc' -- "$@"`
 WITH_GLOG=0
 WITH_THRIFT=0
+WITH_FLATBUFFERS=0
+WITH_GOOGLE_CRC32C=0
 WITH_RDMA=0
+WITH_URMA=0
+URMA_MOCK_MODE=auto
 WITH_MESALINK=0
 WITH_BTHREAD_TRACER=0
 WITH_ASAN=0
+WITH_RISCV_ZVBC=0
+WITH_RISCV_ZBC=0
 BRPC_DEBUG_BTHREAD_SCHE_SAFETY=0
 DEBUGSYMBOLS=-g
 WERROR=
 BRPC_DEBUG_LOCK=0
+WITH_CPU_FREQUENCY=0
 
 if [ $? != 0 ] ; then >&2 $ECHO "Terminating..."; exit 1 ; fi
 
@@ -86,12 +93,20 @@ while true; do
         --cxx ) CXX=$2; shift 2 ;;
         --with-glog ) WITH_GLOG=1; shift 1 ;;
         --with-thrift) WITH_THRIFT=1; shift 1 ;;
+        --with-flatbuffers) WITH_FLATBUFFERS=1; shift 1 ;;
+        --with-google-crc32c) WITH_GOOGLE_CRC32C=1; shift 1 ;;
         --with-rdma) WITH_RDMA=1; shift 1 ;;
+        --with-urma) WITH_URMA=1; shift 1 ;;
+        --with-urma-mock) URMA_MOCK_MODE=on; shift 1 ;;
+        --without-urma-mock) URMA_MOCK_MODE=off; shift 1 ;;
         --with-mesalink) WITH_MESALINK=1; shift 1 ;;
         --with-bthread-tracer) WITH_BTHREAD_TRACER=1; shift 1 ;;
         --with-debug-bthread-sche-safety ) BRPC_DEBUG_BTHREAD_SCHE_SAFETY=1; shift 1 ;;
         --with-debug-lock ) BRPC_DEBUG_LOCK=1; shift 1 ;;
+        --with-cpu-frequency ) WITH_CPU_FREQUENCY=1; shift 1 ;;
         --with-asan) WITH_ASAN=1; shift 1 ;;
+        --with-riscv-zvbc) WITH_RISCV_ZVBC=1; shift 1 ;;
+        --with-riscv-zbc) WITH_RISCV_ZBC=1; shift 1 ;;
         --nodebugsymbols ) DEBUGSYMBOLS=; shift 1 ;;
         --werror ) WERROR=-Werror; shift 1 ;;
         -- ) shift; break ;;
@@ -122,8 +137,8 @@ fi
 print_info "CC=$CC, CXX=$CXX"
 
 GCC_VERSION=$(CXX=$CXX tools/print_gcc_version.sh)
-if [ $GCC_VERSION -gt 0 ] && [ $GCC_VERSION -lt 40800 ]; then
-    >&2 $ECHO "GCC is too old, please install a newer version supporting C++11"
+if [ $GCC_VERSION -eq 0 ] || [ $GCC_VERSION -lt 50000 ]; then
+    >&2 $ECHO "C++ compiler is too old, please install GCC 5.0+ or Clang 3.5+ with C++14 support"
     exit 1
 fi
 
@@ -379,8 +394,12 @@ if [ "$PROTOBUF_VERSION" -ge 4022000 ]; then
     CXXFLAGS="-std=c++17"
     print_success "Found protobuf version $PROTOBUF_VERSION (>= v22, using C++17 with abseil)"
 else
-    CXXFLAGS="-std=c++0x"
+    CXXFLAGS="-std=c++14"
     print_success "Found protobuf version $PROTOBUF_VERSION"
+fi
+if [ $WITH_FLATBUFFERS != 0 ]; then
+    # FlatBuffers support requires C++17 (aligned new for over-aligned objects).
+    CXXFLAGS="-std=c++17"
 fi
 
 CPPFLAGS=
@@ -468,6 +487,7 @@ append_to_output "HDRS=$($ECHO $HDRS)"
 append_to_output "LIBS=$($ECHO $LIBS)"
 append_to_output "PROTOC=$PROTOC"
 append_to_output "PROTOBUF_HDR=$PROTOBUF_HDR"
+append_to_output "WITH_FLATBUFFERS=$WITH_FLATBUFFERS"
 append_to_output "CC=$CC"
 append_to_output "CXX=$CXX"
 append_to_output "GCC_VERSION=$GCC_VERSION"
@@ -475,7 +495,7 @@ append_to_output "STATIC_LINKINGS=$STATIC_LINKINGS"
 append_to_output "DYNAMIC_LINKINGS=$DYNAMIC_LINKINGS"
 
 # CPP means C PreProcessing, not C PlusPlus
-CPPFLAGS="${CPPFLAGS} -DBRPC_WITH_GLOG=$WITH_GLOG -DBRPC_DEBUG_BTHREAD_SCHE_SAFETY=$BRPC_DEBUG_BTHREAD_SCHE_SAFETY -DBRPC_DEBUG_LOCK=$BRPC_DEBUG_LOCK"
+CPPFLAGS="${CPPFLAGS} -DBRPC_WITH_GLOG=$WITH_GLOG -DBRPC_WITH_FLATBUFFERS=$WITH_FLATBUFFERS -DBRPC_DEBUG_BTHREAD_SCHE_SAFETY=$BRPC_DEBUG_BTHREAD_SCHE_SAFETY -DBRPC_DEBUG_LOCK=$BRPC_DEBUG_LOCK -DBUTIL_USE_CPU_FREQUENCY=$WITH_CPU_FREQUENCY"
 
 # Avoid over-optimizations of TLS variables by GCC>=4.8
 # See: https://github.com/apache/brpc/issues/1693
@@ -493,6 +513,45 @@ if [ "$SYSTEM" = "Darwin" ]; then
     if [[ `echo "$version<10.12" | bc -l` == 1 ]]; then
         CPPFLAGS="${CPPFLAGS} -DNO_CLOCK_GETTIME_IN_MAC"
     fi
+fi
+
+if [ $WITH_FLATBUFFERS != 0 ]; then
+    FLATBUFFERS_HDR=$(find_dir_of_header_or_die flatbuffers/flatbuffers.h) || exit 1
+    if [ -z "$FLATC" ]; then
+        FLATC=$(find_bin_or_die flatc) || exit 1
+    fi
+    FLATC=$(command -v "$FLATC") || { echo "Cannot find flatc" >&2; exit 1; }
+    case "$FLATC" in
+        /*) ;;
+        *) FLATC="$PWD/$FLATC" ;;
+    esac
+    FB_VERSION=$(awk '
+        $1 == "#define" && $2 == "FLATBUFFERS_VERSION_MAJOR" { major = $3 }
+        $1 == "#define" && $2 == "FLATBUFFERS_VERSION_MINOR" { minor = $3 }
+        $1 == "#define" && $2 == "FLATBUFFERS_VERSION_REVISION" { rev = $3 }
+        END { print major "." minor "." rev }
+    ' "$FLATBUFFERS_HDR/flatbuffers/base.h") || exit 1
+    FLATC_VERSION=$("$FLATC" --version) || exit 1
+    if [ "$FLATC_VERSION" != "flatc version $FB_VERSION" ]; then
+        echo "FlatBuffers headers $FB_VERSION do not match $FLATC_VERSION" >&2
+        exit 1
+    fi
+    if [ "${FB_VERSION%%.*}" -lt 2 ]; then
+        echo "FlatBuffers 2 or newer is required" >&2
+        exit 1
+    fi
+    append_to_output_headers "$FLATBUFFERS_HDR"
+    append_to_output "FLATC=$FLATC"
+    print_success "Found FlatBuffers $FB_VERSION: $FLATBUFFERS_HDR and $FLATC"
+fi
+
+if [ $WITH_GOOGLE_CRC32C != 0 ]; then
+    CRC32C_HDR=$(find_dir_of_header_or_die crc32c/crc32c.h) || exit 1
+    CRC32C_LIB=$(find_dir_of_lib_or_die crc32c) || exit 1
+    append_to_output_headers "$CRC32C_HDR"
+    append_to_output_linkings "$CRC32C_LIB" crc32c
+    CPPFLAGS="${CPPFLAGS} -DBRPC_WITH_GOOGLE_CRC32C"
+    print_success "Found Google CRC32C: lib=$CRC32C_LIB, hdr=$CRC32C_HDR"
 fi
 
 if [ $WITH_THRIFT != 0 ]; then
@@ -532,6 +591,42 @@ if [ $WITH_RDMA != 0 ]; then
     append_to_output "WITH_RDMA=1"
 fi
 
+if [ $WITH_URMA != 0 ]; then
+    URMA_LIB=$(find_dir_of_lib urma)
+    URMA_HDR=$(find_dir_of_header urma_api.h)
+    if [ -z "$URMA_HDR" ]; then
+        >&2 $ECHO "Fail to find urma_api.h from --headers"
+        exit 1
+    fi
+    URMA_BOND_HDR=$(find_dir_of_header urma_ubagg.h)
+    CPPFLAGS="${CPPFLAGS} -DBRPC_WITH_URMA=1"
+    append_to_output "WITH_URMA=1"
+    append_to_output_headers "$URMA_HDR"
+    if [ -n "$URMA_BOND_HDR" ]; then
+        append_to_output_headers "$URMA_BOND_HDR"
+    fi
+    if [ "$URMA_MOCK_MODE" = "on" ]; then
+        append_to_output "URMA_USE_MOCK=1"
+        print_info "URMA mock forced by --with-urma-mock"
+    elif [ "$URMA_MOCK_MODE" = "off" ]; then
+        if [ -z "$URMA_LIB" ]; then
+            >&2 $ECHO "--without-urma-mock requires liburma"
+            exit 1
+        fi
+        append_to_output_libs "$URMA_LIB"
+        append_to_output "DYNAMIC_LINKINGS+=-lurma"
+        append_to_output "URMA_USE_MOCK=0"
+        print_info "URMA mock disabled by --without-urma-mock"
+    elif [ -n "$URMA_LIB" ]; then
+        append_to_output_libs "$URMA_LIB"
+        append_to_output "DYNAMIC_LINKINGS+=-lurma"
+        append_to_output "URMA_USE_MOCK=0"
+    else
+        append_to_output "URMA_USE_MOCK=1"
+        print_info "liburma not found; using URMA link-time mock"
+    fi
+fi
+
 if [ $WITH_MESALINK != 0 ]; then
     CPPFLAGS="${CPPFLAGS} -DUSE_MESALINK"
 fi
@@ -539,11 +634,22 @@ fi
 append_to_output "CPPFLAGS=${CPPFLAGS}"
 append_to_output "# without the flag, linux+arm64 may crash due to folding on TLS.
 ifeq (\$(CC),gcc)
-  ifeq (\$(shell uname -p),aarch64) 
+  ifeq (\$(shell uname -p),aarch64)
     CPPFLAGS+=-fno-gcse
   endif
 endif
 "
+
+# RISC-V Zvbc/Zbc support
+if [ "$(uname -m)" = "riscv64" ]; then
+    if [ $WITH_RISCV_ZVBC != 0 ]; then
+        CXXFLAGS="${CXXFLAGS} -march=rv64gcv_zbc_zvbc"
+        print_success "RISC-V Zvbc enabled: -march=rv64gcv_zbc_zvbc"
+    elif [ $WITH_RISCV_ZBC != 0 ]; then
+        CXXFLAGS="${CXXFLAGS} -march=rv64gc_zbc"
+        print_success "RISC-V Zbc enabled: -march=rv64gc_zbc"
+    fi
+fi
 
 append_to_output "CXXFLAGS=${CXXFLAGS}"
 
@@ -618,8 +724,9 @@ else
     GTEST_HDR=$(find_dir_of_header_or_die gtest/gtest.h)
     append_to_output_libs $GTEST_LIB "    "
     append_to_output_headers $GTEST_HDR "    "
-    append_to_output_linkings $GTEST_LIB gtest "    "
+    # gtest_main depends on gtest, including when all tests are compiled out.
     append_to_output_linkings $GTEST_LIB gtest_main "    "
+    append_to_output_linkings $GTEST_LIB gtest "    "
 fi
 append_to_output "endif"
 
@@ -633,6 +740,16 @@ cat << EOF > src/butil/config.h
 #undef BRPC_WITH_GLOG
 #endif
 #define BRPC_WITH_GLOG $WITH_GLOG
+
+#ifdef BRPC_WITH_FLATBUFFERS
+#undef BRPC_WITH_FLATBUFFERS
+#endif
+#define BRPC_WITH_FLATBUFFERS $WITH_FLATBUFFERS
+
+#ifdef BUTIL_USE_CPU_FREQUENCY
+#undef BUTIL_USE_CPU_FREQUENCY
+#endif
+#define BUTIL_USE_CPU_FREQUENCY $WITH_CPU_FREQUENCY
 
 #endif  // BUTIL_CONFIG_H
 EOF
@@ -651,7 +768,9 @@ print_info "C++ std:   $CXXFLAGS"
 print_info "System:    $SYSTEM"
 if [ $WITH_GLOG -ne 0 ]; then print_info "With glog: yes"; fi
 if [ $WITH_THRIFT -ne 0 ]; then print_info "With thrift: yes"; fi
+if [ $WITH_FLATBUFFERS -ne 0 ]; then print_info "With FlatBuffers: yes"; fi
 if [ $WITH_RDMA -ne 0 ]; then print_info "With RDMA: yes"; fi
+if [ $WITH_URMA -ne 0 ]; then print_info "With URMA: yes"; fi
 if [ $WITH_MESALINK -ne 0 ]; then print_info "With MesaLink: yes"; fi
 if [ $WITH_BTHREAD_TRACER -ne 0 ]; then print_info "With bthread tracer: yes"; fi
 if [ $WITH_ASAN -ne 0 ]; then print_info "With ASAN: yes"; fi

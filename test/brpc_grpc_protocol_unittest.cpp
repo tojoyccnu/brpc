@@ -22,8 +22,16 @@
 #include "brpc/server.h"
 #include "brpc/channel.h"
 #include "brpc/grpc.h"
+#include "bthread/bthread.h"
 #include "butil/time.h"
 #include "grpc.pb.h"
+
+namespace brpc {
+namespace policy {
+DECLARE_int32(h2_client_stream_window_size);
+DECLARE_int32(h2_client_connection_window_size);
+} // namespace policy
+} // namespace brpc
 
 int main(int argc, char* argv[]) {
     testing::InitGoogleTest(&argc, argv);
@@ -41,7 +49,6 @@ int main(int argc, char* argv[]) {
 
 namespace {
 
-const std::string g_server_addr = "127.0.0.1:8011";
 const std::string g_prefix = "Hello, ";
 const std::string g_req = "wyt";
 const int64_t g_timeout_ms = 1000;
@@ -88,15 +95,37 @@ public:
     }
 };
 
+class WindowGrpcService : public ::test::GrpcService {
+public:
+    void Method(::google::protobuf::RpcController*,
+                const ::test::GrpcRequest* req,
+                ::test::GrpcResponse* res,
+                ::google::protobuf::Closure* done) override {
+        brpc::ClosureGuard done_guard(done);
+        const std::string& msg = req->message();
+        const std::string prefix = "resp_size:";
+        if (msg.compare(0, prefix.size(), prefix) == 0) {
+            size_t n = static_cast<size_t>(strtoull(msg.c_str() + prefix.size(), nullptr, 10));
+            char fill = msg.back();
+            if (fill >= '0' && fill <= '9') {
+                fill = 'r';
+            }
+            res->set_message(std::string(n, fill));
+        } else {
+            res->set_message(msg);
+        }
+    }
+};
+
 class GrpcTest : public ::testing::Test {
 protected:
     GrpcTest() {
         EXPECT_EQ(0, _server.AddService(&_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
-        EXPECT_EQ(0, _server.Start(g_server_addr.c_str(), NULL));
+        EXPECT_EQ(0, _server.Start(0, nullptr));
         brpc::ChannelOptions options;
         options.protocol = g_protocol;
         options.timeout_ms = g_timeout_ms;
-        EXPECT_EQ(0, _channel.Init(g_server_addr.c_str(), "", &options));
+        EXPECT_EQ(0, _channel.Init(_server.listen_address(), &options));
     }
 
     virtual ~GrpcTest() {};
@@ -115,7 +144,7 @@ protected:
         req.set_return_error(false);
 
         test::GrpcService_Stub stub(&_channel);
-        stub.Method(&cntl, &req, &res, NULL);
+        stub.Method(&cntl, &req, &res, nullptr);
         EXPECT_FALSE(cntl.Failed()) << cntl.ErrorCode() << ": " << cntl.ErrorText();
         EXPECT_EQ(res.message(), g_prefix + g_req);
     }
@@ -169,7 +198,7 @@ TEST_F(GrpcTest, return_error) {
     req.set_gzip(false);
     req.set_return_error(true);
     test::GrpcService_Stub stub(&_channel);
-    stub.Method(&cntl, &req, &res, NULL);
+    stub.Method(&cntl, &req, &res, nullptr);
     EXPECT_TRUE(cntl.Failed());
     EXPECT_EQ(cntl.ErrorCode(), brpc::EINTERNAL);
     EXPECT_TRUE(butil::StringPiece(cntl.ErrorText()).ends_with(butil::string_printf("%s", g_prefix.c_str())));
@@ -180,7 +209,7 @@ TEST_F(GrpcTest, RpcTimedOut) {
     brpc::ChannelOptions options;
     options.protocol = g_protocol;
     options.timeout_ms = g_timeout_ms;
-    EXPECT_EQ(0, channel.Init(g_server_addr.c_str(), "", &options));
+    EXPECT_EQ(0, channel.Init(_server.listen_address(), &options));
 
     test::GrpcRequest req;
     test::GrpcResponse res;
@@ -189,7 +218,7 @@ TEST_F(GrpcTest, RpcTimedOut) {
     req.set_gzip(false);
     req.set_return_error(false);
     test::GrpcService_Stub stub(&_channel);
-    stub.MethodTimeOut(&cntl, &req, &res, NULL);
+    stub.MethodTimeOut(&cntl, &req, &res, nullptr);
     EXPECT_TRUE(cntl.Failed());
     EXPECT_EQ(cntl.ErrorCode(), brpc::ERPCTIMEDOUT);
 }
@@ -202,7 +231,7 @@ TEST_F(GrpcTest, MethodNotExist) {
     req.set_gzip(false);
     req.set_return_error(false);
     test::GrpcService_Stub stub(&_channel);
-    stub.MethodNotExist(&cntl, &req, &res, NULL);
+    stub.MethodNotExist(&cntl, &req, &res, nullptr);
     EXPECT_TRUE(cntl.Failed());
     EXPECT_EQ(cntl.ErrorCode(), brpc::EINTERNAL);
     ASSERT_TRUE(butil::StringPiece(cntl.ErrorText()).ends_with("Method MethodNotExist() not implemented."));
@@ -223,7 +252,15 @@ TEST_F(GrpcTest, GrpcTimeOut) {
         "HHHH", "-1",
         "112", "-1",
         "H999m", "-1",
-        "", "-1"
+        "", "-1",
+        // out of range: more digits than the gRPC wire format allows, or
+        // negative. The large ones overflowed the conversion to microseconds.
+        "100000000S", "-1",
+        "18446744073710S", "-1",
+        "2562047789H", "-1",
+        "9223372036854775807u", "-1",
+        "9223372036854775807n", "-1",
+        "-1S", "-1"
     };
 
     // test all timeout format
@@ -234,11 +271,11 @@ TEST_F(GrpcTest, GrpcTimeOut) {
         req.set_message(g_req);
         req.set_gzip(false);
         req.set_return_error(false);
-        req.set_timeout_us((int64_t)(strtol(timeouts[i+1], NULL, 10)));
+        req.set_timeout_us((int64_t)(strtol(timeouts[i+1], nullptr, 10)));
         cntl.set_timeout_ms(-1);
         cntl.http_request().SetHeader("grpc-timeout", timeouts[i]);
         test::GrpcService_Stub stub(&_channel);
-        stub.Method(&cntl, &req, &res, NULL);
+        stub.Method(&cntl, &req, &res, nullptr);
         EXPECT_FALSE(cntl.Failed());
     }
 
@@ -253,7 +290,7 @@ TEST_F(GrpcTest, GrpcTimeOut) {
         req.set_timeout_us(9876000);
         cntl.set_timeout_ms(9876);
         test::GrpcService_Stub stub(&_channel);
-        stub.Method(&cntl, &req, &res, NULL);
+        stub.Method(&cntl, &req, &res, nullptr);
         EXPECT_FALSE(cntl.Failed());
     }
 
@@ -267,8 +304,151 @@ TEST_F(GrpcTest, GrpcTimeOut) {
         req.set_return_error(false);
         req.set_timeout_us(g_timeout_ms * 1000);
         test::GrpcService_Stub stub(&_channel);
-        stub.Method(&cntl, &req, &res, NULL);
+        stub.Method(&cntl, &req, &res, nullptr);
         EXPECT_FALSE(cntl.Failed());
+    }
+}
+
+TEST(GrpcProtocol, client_sends_large_request_with_small_remote_window) {
+    WindowGrpcService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    brpc::ServerOptions server_options;
+    server_options.h2_settings.stream_window_size = 32;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+
+    brpc::Channel channel;
+    brpc::ChannelOptions channel_options;
+    channel_options.protocol = g_protocol;
+    channel_options.timeout_ms = 10000;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &channel_options));
+    test::GrpcService_Stub stub(&channel);
+
+    // Establish the H2 connection and receive the server SETTINGS first.
+    {
+        test::GrpcRequest request;
+        test::GrpcResponse response;
+        brpc::Controller cntl;
+        request.set_message("warmup");
+        request.set_gzip(false);
+        request.set_return_error(false);
+        stub.Method(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(request.message(), response.message());
+    }
+
+    test::GrpcRequest request;
+    test::GrpcResponse response;
+    brpc::Controller cntl;
+    request.set_message(std::string(128 * 1024, 'x'));
+    request.set_gzip(false);
+    request.set_return_error(false);
+    stub.Method(&cntl, &request, &response, nullptr);
+    EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    EXPECT_EQ(request.message(), response.message());
+}
+
+TEST(GrpcProtocol, server_sends_large_response_with_small_remote_window) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    // Simulate a gRPC client with a tiny stream window (256 bytes) and
+    // RFC 7540 default 64 KiB connection window receiving a 512 KiB response
+    // to a tiny request (like GetClusterOverallStatus).
+    brpc::policy::FLAGS_h2_client_stream_window_size = 256;
+    brpc::policy::FLAGS_h2_client_connection_window_size = 65535;
+
+    WindowGrpcService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+
+    brpc::Channel channel;
+    brpc::ChannelOptions channel_options;
+    channel_options.protocol = g_protocol;
+    channel_options.timeout_ms = 10000;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &channel_options));
+    test::GrpcService_Stub stub(&channel);
+
+    // Warmup RPC so Server receives Client's SETTINGS (stream_window_size=256)
+    {
+        test::GrpcRequest request;
+        test::GrpcResponse response;
+        brpc::Controller cntl;
+        request.set_message("warmup");
+        request.set_gzip(false);
+        request.set_return_error(false);
+        stub.Method(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ("warmup", response.message());
+    }
+
+    // Request a 512 KiB response with a tiny request
+    const size_t resp_size = 512 * 1024;
+    test::GrpcRequest request;
+    test::GrpcResponse response;
+    brpc::Controller cntl;
+    request.set_message(butil::string_printf("resp_size:%zu:A", resp_size));
+    request.set_gzip(false);
+    request.set_return_error(false);
+    stub.Method(&cntl, &request, &response, nullptr);
+    EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    EXPECT_EQ(std::string(resp_size, 'A'), response.message());
+}
+
+struct ConcurrentGrpcCallArg {
+    test::GrpcService_Stub* stub;
+    size_t resp_size;
+    char fill;
+    bool ok;
+};
+
+static void* RunConcurrentGrpcCall(void* void_arg) {
+    ConcurrentGrpcCallArg* arg = static_cast<ConcurrentGrpcCallArg*>(void_arg);
+    test::GrpcRequest request;
+    test::GrpcResponse response;
+    brpc::Controller cntl;
+    request.set_message(butil::string_printf("resp_size:%zu:%c", arg->resp_size, arg->fill));
+    request.set_gzip(false);
+    request.set_return_error(false);
+    arg->stub->Method(&cntl, &request, &response, nullptr);
+    arg->ok = !cntl.Failed() && (response.message() == std::string(arg->resp_size, arg->fill));
+    if (cntl.Failed()) {
+        LOG(ERROR) << "Concurrent gRPC failed: " << cntl.ErrorText();
+    }
+    return nullptr;
+}
+
+TEST(GrpcProtocol, concurrent_large_responses_with_small_remote_window) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    // 8 concurrent streams each returning 128 KiB (1 MiB total) over a single
+    // HTTP/2 connection with 4 KiB stream window and 64 KiB connection window.
+    brpc::policy::FLAGS_h2_client_stream_window_size = 4096;
+    brpc::policy::FLAGS_h2_client_connection_window_size = 65535;
+
+    WindowGrpcService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+
+    brpc::Channel channel;
+    brpc::ChannelOptions channel_options;
+    channel_options.protocol = g_protocol;
+    channel_options.timeout_ms = 15000;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &channel_options));
+    test::GrpcService_Stub stub(&channel);
+
+    const int kNumStreams = 8;
+    bthread_t tids[kNumStreams];
+    ConcurrentGrpcCallArg args[kNumStreams];
+    for (int i = 0; i < kNumStreams; ++i) {
+        args[i].stub = &stub;
+        args[i].resp_size = 128 * 1024;
+        args[i].fill = static_cast<char>('A' + i);
+        args[i].ok = false;
+        ASSERT_EQ(0, bthread_start_background(&tids[i], nullptr, RunConcurrentGrpcCall, &args[i]));
+    }
+    for (int i = 0; i < kNumStreams; ++i) {
+        bthread_join(tids[i], nullptr);
+        EXPECT_TRUE(args[i].ok) << "Stream " << i << " failed";
     }
 }
 

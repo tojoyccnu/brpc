@@ -35,10 +35,14 @@
 #include "brpc/serialized_request.h"
 #include "brpc/serialized_response.h"
 #include "brpc/details/usercode_backup_pool.h"       // TooManyUserCode
-#include "brpc/rdma/rdma_helper.h"
 #include "brpc/policy/esp_authenticator.h"
 #include "brpc/transport_factory.h"
 #include "brpc/details/controller_private_accessor.h"
+#include "brpc/details/ssl_helper.h"
+#if BRPC_WITH_FLATBUFFERS
+#include "brpc/flatbuffers/message.h"
+#include "brpc/flatbuffers/service.h"
+#endif
 
 namespace brpc {
 
@@ -63,10 +67,10 @@ ChannelOptions::ChannelOptions()
     , succeed_without_server(true)
     , log_succeed_without_server(true)
     , socket_mode(SOCKET_MODE_TCP)
-    , auth(NULL)
-    , backup_request_policy(NULL)
-    , retry_policy(NULL)
-    , ns_filter(NULL)
+    , auth(nullptr)
+    , backup_request_policy(nullptr)
+    , retry_policy(nullptr)
+    , ns_filter(nullptr)
 {}
 
 ChannelSSLOptions* ChannelOptions::mutable_ssl_options() {
@@ -76,8 +80,8 @@ ChannelSSLOptions* ChannelOptions::mutable_ssl_options() {
     return _ssl_options.get();
 }
 
-static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
-    if (opt.auth == NULL &&
+ChannelSignature Channel::ComputeChannelSignature(const ChannelOptions& opt) {
+    if (opt.socket_mode == SOCKET_MODE_TCP && opt.auth == nullptr &&
         !opt.has_ssl_options() &&
         opt.client_host.empty() &&
         opt.device_name.empty() &&
@@ -86,6 +90,7 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
         // Returning zeroized result by default is more intuitive for users.
         return ChannelSignature();
     }
+    uint32_t socket_mode = static_cast<uint32_t>(opt.socket_mode);
     uint32_t seed = 0;
     std::string buf;
     buf.reserve(1024);
@@ -94,6 +99,8 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
         buf.clear();
         butil::MurmurHash3_x64_128_Init(&mm_ctx, seed);
 
+        // Separate socket reuse by transport mode with a fixed-width prefix.
+        buf.append(reinterpret_cast<const char*>(&socket_mode), sizeof(socket_mode));
         if (!opt.connection_group.empty()) {
             buf.append("|conng=");
             buf.append(opt.connection_group);
@@ -128,12 +135,13 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
             buf.push_back('|');
             buf.append((char*)&verify.verify_depth, sizeof(verify.verify_depth));
             buf.push_back('|');
+            buf.append((char*)&verify.verify_mode, sizeof(verify.verify_mode));
+            buf.push_back('|');
             buf.append(verify.ca_file_path);
+            buf.push_back('|');
+            buf.append(verify.expected_peer_name);
         } else {
             // All disabled ChannelSSLOptions are the same
-        }
-        if (opt.socket_mode == SOCKET_MODE_RDMA) {
-            buf.append("|rdma");
         }
         butil::MurmurHash3_x64_128_Update(&mm_ctx, buf.data(), buf.size());
         buf.clear();
@@ -162,9 +170,9 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
 
 Channel::Channel(ProfilerLinker)
     : _server_id(INVALID_SOCKET_ID)
-    , _serialize_request(NULL)
-    , _pack_request(NULL)
-    , _get_method_name(NULL)
+    , _serialize_request(nullptr)
+    , _pack_request(nullptr)
+    , _get_method_name(nullptr)
     , _preferred_index(-1) {
 }
 
@@ -181,7 +189,7 @@ int Channel::InitChannelOptions(const ChannelOptions* options) {
         _options = *options;
     }
     const Protocol* protocol = FindProtocol(_options.protocol);
-    if (NULL == protocol || !protocol->support_client()) {
+    if (nullptr == protocol || !protocol->support_client()) {
         LOG(ERROR) << "Channel does not support the protocol";
         return -1;
     }
@@ -201,7 +209,7 @@ int Channel::InitChannelOptions(const ChannelOptions* options) {
 
     // Check connection_type
     if (_options.connection_type == CONNECTION_TYPE_UNKNOWN) {
-        // Save has_error which will be overriden in later assignments to
+        // Save has_error which will be overridden in later assignments to
         // connection_type.
         const bool has_error = _options.connection_type.has_error();
         
@@ -233,7 +241,7 @@ int Channel::InitChannelOptions(const ChannelOptions* options) {
     }
 
     if (_options.protocol == PROTOCOL_ESP) {
-        if (_options.auth == NULL) {
+        if (_options.auth == nullptr) {
             _options.auth = policy::global_esp_authenticator();
         }
     }
@@ -249,15 +257,19 @@ int Channel::InitChannelOptions(const ChannelOptions* options) {
 
 int Channel::Init(const char* server_addr_and_port,
                   const ChannelOptions* options) {
+    if (_server_id != INVALID_SOCKET_ID || _lb != NULL) {
+        LOG(ERROR) << "Channel=" << this << " has already been initialized";
+        return -1;
+    }
     GlobalInitializeOrDie();
     butil::EndPoint point;
     const AdaptiveProtocolType& ptype = (options ? options->protocol : _options.protocol);
     const Protocol* protocol = FindProtocol(ptype);
-    if (protocol == NULL || !protocol->support_client()) {
+    if (protocol == nullptr || !protocol->support_client()) {
         LOG(ERROR) << "Channel does not support the protocol";
         return -1;
     }
-    if (protocol->parse_server_address != NULL) {
+    if (protocol->parse_server_address != nullptr) {
         if (!protocol->parse_server_address(&point, server_addr_and_port)) {
             LOG(ERROR) << "Fail to parse address=`" << server_addr_and_port << '\'';
             return -1;
@@ -282,15 +294,19 @@ int Channel::Init(const char* server_addr_and_port,
 
 int Channel::Init(const char* server_addr, int port,
                   const ChannelOptions* options) {
+    if (_server_id != INVALID_SOCKET_ID || _lb != NULL) {
+        LOG(ERROR) << "Channel=" << this << " has already been initialized";
+        return -1;
+    }
     GlobalInitializeOrDie();
     butil::EndPoint point;
     const AdaptiveProtocolType& ptype = (options ? options->protocol : _options.protocol);
     const Protocol* protocol = FindProtocol(ptype);
-    if (protocol == NULL || !protocol->support_client()) {
+    if (protocol == nullptr || !protocol->support_client()) {
         LOG(ERROR) << "Channel does not support the protocol";
         return -1;
     }
-    if (protocol->parse_server_address != NULL) {
+    if (protocol->parse_server_address != nullptr) {
         if (!protocol->parse_server_address(&point, server_addr)) {
             LOG(ERROR) << "Fail to parse address=`" << server_addr << '\'';
             return -1;
@@ -319,9 +335,29 @@ static int CreateSocketSSLContext(const ChannelOptions& options,
         (*ssl_ctx)->sni_name = options.ssl_options().sni_name;
         (*ssl_ctx)->alpn_protocols = options.ssl_options().alpn_protocols;
     } else {
-        (*ssl_ctx) = NULL;
+        (*ssl_ctx) = nullptr;
     }
     return 0;
+}
+
+static void SetHttpsPeerName(const std::string& host,
+                             ChannelOptions* options) {
+    ChannelSSLOptions* ssl = options->mutable_ssl_options();
+    if (ssl->sni_name.empty()) {
+        ssl->sni_name = host;
+    }
+    VerifyOptions& verify = ssl->verify;
+    if (verify.verify_depth > 0 &&
+        verify.verify_mode != VerifyMode::VERIFY_NONE &&
+        verify.expected_peer_name.empty()) {
+        if (SupportsPeerNameVerification()) {
+            verify.expected_peer_name = host;
+        } else {
+            LOG_ONCE(WARNING)
+                << "The TLS backend does not support server identity "
+                << "verification; only the certificate chain will be verified";
+        }
+    }
 }
 
 int Channel::Init(butil::EndPoint server_addr_and_port,
@@ -333,19 +369,22 @@ int Channel::InitSingle(const butil::EndPoint& server_addr_and_port,
                         const char* raw_server_address,
                         const ChannelOptions* options,
                         int raw_port) {
+    if (_server_id != INVALID_SOCKET_ID || _lb != NULL) {
+        LOG(ERROR) << "Channel=" << this << " has already been initialized";
+        return -1;
+    }
     GlobalInitializeOrDie();
     if (InitChannelOptions(options) != 0) {
         return -1;
     }
-    int* port_out = raw_port == -1 ? &raw_port: NULL;
+    int* port_out = raw_port == -1 ? &raw_port: nullptr;
     ParseURL(raw_server_address, &_scheme, &_service_name, port_out);
+    const std::string host = _service_name;
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
     if (_options.protocol == brpc::PROTOCOL_HTTP && _scheme == "https") {
-        if (_options.mutable_ssl_options()->sni_name.empty()) {
-            _options.mutable_ssl_options()->sni_name = _service_name;
-        }
+        SetHttpsPeerName(host, &_options);
     }
     const int port = server_addr_and_port.port;
     if (port < 0) {
@@ -382,9 +421,13 @@ int Channel::InitSingle(const butil::EndPoint& server_addr_and_port,
 int Channel::Init(const char* ns_url,
                   const char* lb_name,
                   const ChannelOptions* options) {
-    if (lb_name == NULL || *lb_name == '\0') {
+    if (lb_name == nullptr || *lb_name == '\0') {
         // Treat ns_url as server_addr_and_port
         return Init(ns_url, options);
+    }
+    if (_server_id != INVALID_SOCKET_ID || _lb != NULL) {
+        LOG(ERROR) << "Channel=" << this << " has already been initialized";
+        return -1;
     }
     GlobalInitializeOrDie();
     if (InitChannelOptions(options) != 0) {
@@ -392,13 +435,12 @@ int Channel::Init(const char* ns_url,
     }
     int raw_port = -1;
     ParseURL(ns_url, &_scheme, &_service_name, &raw_port);
+    const std::string host = _service_name;
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
     if (_options.protocol == brpc::PROTOCOL_HTTP && _scheme == "https") {
-        if (_options.mutable_ssl_options()->sni_name.empty()) {
-            _options.mutable_ssl_options()->sni_name = _service_name;
-        }
+        SetHttpsPeerName(host, &_options);
     }
     butil::EndPoint client_endpoint;
     if (!_options.client_host.empty() &&
@@ -407,12 +449,7 @@ int Channel::Init(const char* ns_url,
         LOG(ERROR) << "Invalid client host=`" << _options.client_host << '\'';
         return -1;
     }
-    std::unique_ptr<LoadBalancerWithNaming> lb(new (std::nothrow)
-                                                   LoadBalancerWithNaming);
-    if (NULL == lb) {
-        LOG(FATAL) << "Fail to new LoadBalancerWithNaming";
-        return -1;        
-    }
+    std::unique_ptr<LoadBalancerWithNaming> lb(new LoadBalancerWithNaming);
     GetNamingServiceThreadOptions ns_opt;
     ns_opt.succeed_without_server = _options.succeed_without_server;
     ns_opt.log_succeed_without_server = _options.log_succeed_without_server;
@@ -448,6 +485,27 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
                          const google::protobuf::Message* request,
                          google::protobuf::Message* response,
                          google::protobuf::Closure* done) {
+    static_cast<Controller*>(controller_base)->_flatbuffers_method = nullptr;
+    CallMethodInternal(method, controller_base, request, response, done, false);
+}
+
+#if BRPC_WITH_FLATBUFFERS
+void Channel::FBCallMethod(const flatbuffers::MethodDescriptor* method,
+                           google::protobuf::RpcController* controller_base,
+                           const flatbuffers::Message* request,
+                           flatbuffers::Message* response,
+                           google::protobuf::Closure* done) {
+    static_cast<Controller*>(controller_base)->_flatbuffers_method = method;
+    CallMethodInternal(nullptr, controller_base, request, response, done, true);
+}
+#endif
+
+void Channel::CallMethodInternal(
+        const google::protobuf::MethodDescriptor* method,
+        google::protobuf::RpcController* controller_base,
+        const google::protobuf::Message* request,
+        google::protobuf::Message* response,
+        google::protobuf::Closure* done, bool is_fb) {
     const int64_t start_send_real_us = butil::gettimeofday_us();
     Controller* cntl = static_cast<Controller*>(controller_base);
     cntl->OnRPCBegin(start_send_real_us);
@@ -479,7 +537,7 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
     }
     const CallId correlation_id = cntl->call_id();
     const int rc = bthread_id_lock_and_reset_range(
-                    correlation_id, NULL, 2 + cntl->max_retry());
+                    correlation_id, nullptr, 2 + cntl->max_retry());
     if (rc != 0) {
         CHECK_EQ(EINVAL, rc);
         if (!cntl->FailedInline()) {
@@ -502,12 +560,17 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
         return;
     }
     cntl->set_used_by_rpc();
+    const bool is_fb_protocol = (_options.protocol == PROTOCOL_FLATBUFFERS_RPC);
 
-    if (cntl->_sender == NULL && IsTraceable(Span::tls_parent().get())) {
+    if (cntl->_sender == nullptr && IsTraceable(Span::tls_parent().get())) {
         const int64_t start_send_us = butil::cpuwide_time_us();
         std::string method_name;
-        if (_get_method_name) {
+        if (_get_method_name && is_fb == is_fb_protocol) {
             method_name = butil::EnsureString(_get_method_name(method, cntl));
+#if BRPC_WITH_FLATBUFFERS
+        } else if (is_fb && cntl->_flatbuffers_method) {
+            method_name = cntl->_flatbuffers_method->full_name();
+#endif
         } else if (method) {
             method_name = butil::EnsureString(method->full_name());
         } else {
@@ -534,7 +597,7 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
     // one in ChannelOptions
     cntl->_connect_timeout_ms = _options.connect_timeout_ms;
     if (cntl->backup_request_ms() == UNSET_MAGIC_NUM &&
-        NULL == cntl->_backup_request_policy) {
+        nullptr == cntl->_backup_request_policy) {
         cntl->set_backup_request_ms(_options.backup_request_ms);
         cntl->_backup_request_policy = _options.backup_request_policy;
     }
@@ -555,6 +618,33 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
     // Share the lb with controller.
     cntl->_lb = _lb;
 
+    const char* entry_error = nullptr;
+    if (is_fb != is_fb_protocol) {
+        entry_error = is_fb ? "FlatBuffers calls require the fb_rpc protocol" :
+                              "The fb_rpc protocol requires FBCallMethod";
+    }
+#if BRPC_WITH_FLATBUFFERS
+    else if (is_fb) {
+        if (!cntl->_flatbuffers_method || !request || !response) {
+            entry_error = "FlatBuffers method, request and response "
+                          "must not be null";
+        } else if (_options.auth != nullptr) {
+            // An authenticated shared socket may skip the packer's auth check.
+            entry_error = "The fb_rpc protocol does not support authentication";
+        } else if (!cntl->_request_streams.empty() ||
+                   !cntl->_response_streams.empty()) {
+            entry_error = "The fb_rpc protocol does not support streams";
+        }
+    }
+#endif
+    if (entry_error) {
+        // A custom retry policy must not pack an unserialized request. Keep
+        // the normal completion path; callbacks may delete the controller.
+        cntl->set_max_retry(0);
+        cntl->SetFailed(EINVAL, "%s", entry_error);
+        return cntl->HandleSendFailed();
+    }
+
     // Ensure that serialize_request is done before pack_request in all
     // possible executions, including:
     //   HandleSendFailed => OnVersionedRPCReturned => IssueRPC(pack_request)
@@ -565,7 +655,7 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
         return cntl->HandleSendFailed();
     }
     if (FLAGS_usercode_in_pthread &&
-        done != NULL &&
+        done != nullptr &&
         TooManyUserCode()) {
         cntl->SetFailed(ELIMIT, "Too many user code to run when "
                         "-usercode_in_pthread is on");
@@ -576,7 +666,7 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
         // Currently we cannot handle retry and backup request correctly
         cntl->set_max_retry(0);
         cntl->set_backup_request_ms(-1);
-        cntl->_backup_request_policy = NULL;
+        cntl->_backup_request_policy = nullptr;
     }
 
     if (cntl->backup_request_ms() >= 0 &&
@@ -619,7 +709,7 @@ void Channel::CallMethod(const google::protobuf::MethodDescriptor* method,
     }
 
     cntl->IssueRPC(start_send_real_us);
-    if (done == NULL) {
+    if (done == nullptr) {
         // MUST wait for response when sending synchronous RPC. It will
         // be woken up by callback when RPC finishes (succeeds or still
         // fails after retry)
@@ -644,7 +734,7 @@ int Channel::Weight() {
 }
 
 int Channel::CheckHealth() {
-    if (_lb == NULL) {
+    if (_lb == nullptr) {
         SocketUniquePtr ptr;
         if (Socket::Address(_server_id, &ptr) == 0 && ptr->IsAvailable()) {
             return 0;
@@ -652,7 +742,7 @@ int Channel::CheckHealth() {
         return -1;
     } else {
         SocketUniquePtr tmp_sock;
-        LoadBalancer::SelectIn sel_in = { 0, false, true, 0, NULL };
+        LoadBalancer::SelectIn sel_in = { 0, false, true, 0, nullptr };
         LoadBalancer::SelectOut sel_out(&tmp_sock);
         return _lb->SelectServer(sel_in, &sel_out);
     }

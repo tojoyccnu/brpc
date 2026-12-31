@@ -24,8 +24,11 @@
 #include <sstream>                      // std::ostringstream
 #include <list>                         // std::list
 #include <string>                       // std::string
+#include <vector>                       // std::vector
+#include <memory>                       // std::shared_ptr
 #include "butil/macros.h"               // DISALLOW_COPY_AND_ASSIGN
 #include "butil/strings/string_piece.h" // butil::StringPiece
+#include "bvar/detail/exposed_ref.h"     // detail::ExposedRef
 
 namespace bvar {
 
@@ -34,7 +37,16 @@ struct DumpOptions;
 
 class MVariableBase {
 public:
+    // Shared, single-use handle that lets describe_exposed()/dump_exposed()
+    // call describe()/dump() OUTSIDE the global MVarMap lock (issue #2888).
+    using SharedExposedRef = detail::SharedExposedRef<MVariableBase>;
+    using ScopedExposedRef = detail::ScopedExposedRef<MVariableBase>;
+
     MVariableBase() = default;
+
+    // mbvar uses bvar, bvar uses TLS, thus copying/assignment need to copy TLS stuff as well,
+    // which is heavy. We disable copying/assignment now.
+    DISALLOW_COPY_AND_ASSIGN(MVariableBase);
 
     virtual ~MVariableBase();
 
@@ -63,7 +75,10 @@ public:
         return expose_impl(prefix, name);
     }
 
-    // Dump this mvariable
+    // Dump this mvariable, returning the number of metrics written out. One
+    // mvariable holds one value per label combination, and a composite value
+    // (a Histogram, a LatencyRecorder) writes several metrics out of each, so
+    // the count is a number of metrics and not of label combinations.
     virtual size_t dump(Dumper* dumper, const DumpOptions* options) = 0;
 
     // Hide this variable so that it's not counted in *_exposed functions.
@@ -80,9 +95,11 @@ public:
 
     // Find all exposed mvariables matching `white_wildcards' but
     // `black_wildcards' and send them to `dumper'.
-    // Use default options when `options' is NULL.
-    // Return number of dumped mvariables, -1 on error.
-    static size_t dump_exposed(Dumper* dumper, const DumpOptions* options);
+    // Use default options when `options' is nullptr.
+    // Return the number of dumped metrics, which is what every dump() reports
+    // and not the number of mvariables, -1 on error. The number is capped by
+    // -bvar_max_dump_multi_dimension_metric_number.
+    static int dump_exposed(Dumper* dumper, const DumpOptions* options);
 
     // Find an exposed mvariable by `name' and put its description into `os'.
     // Returns 0 on found, -1 otherwise.
@@ -102,15 +119,13 @@ public:
 #endif
 
 protected:
-    int expose_impl(const butil::StringPiece& prefix,
-                    const butil::StringPiece& name);
+    virtual int expose_impl(const butil::StringPiece& prefix,
+                            const butil::StringPiece& name);
 
 protected:
     std::string _name;
-
-    // mbvar uses bvar, bvar uses TLS, thus copying/assignment need to copy TLS stuff as well,
-    // which is heavy. We disable copying/assignment now. 
-    DISALLOW_COPY_AND_ASSIGN(MVariableBase);
+    // Shared indirection handle for describe()/dump() outside the MVarMap lock.
+    SharedExposedRef _ref;
 };
 
 template <typename KeyType>

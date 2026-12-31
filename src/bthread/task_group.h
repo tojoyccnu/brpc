@@ -22,16 +22,37 @@
 #ifndef BTHREAD_TASK_GROUP_H
 #define BTHREAD_TASK_GROUP_H
 
-#include "butil/time.h"                             // cpuwide_time_ns
+#include "butil/time.h"
+#include "butil/containers/stack_container.h"
+#include "butil/synchronization/seqlock.h"
 #include "bthread/task_control.h"
-#include "bthread/task_meta.h"                     // bthread_t, TaskMeta
-#include "bthread/work_stealing_queue.h"           // WorkStealingQueue
-#include "bthread/remote_task_queue.h"             // RemoteTaskQueue
-#include "butil/resource_pool.h"                    // ResourceId
+#include "bthread/task_meta.h"
+#include "bthread/work_stealing_queue.h"
+#include "bthread/remote_task_queue.h"
+#include "butil/resource_pool.h"
 #include "bthread/parking_lot.h"
 #include "bthread/prime_offset.h"
 
 namespace bthread {
+
+class TaskGroup;
+// Resolve the current worker again after any operation that may suspend.
+TaskGroup*& tls_task_group();
+
+// Each submitting pthread records its own pending remote notifications.
+// The target queues themselves may have many producers.
+class RemoteTaskBatch {
+public:
+    TaskGroup* find(bthread_tag_t tag) const;
+    void add(TaskGroup* target);
+    void flush();
+
+private:
+    // Most batches touch only one or two remote tags.
+    butil::StackVector<TaskGroup*, 2> _targets;
+};
+
+RemoteTaskBatch& tls_remote_task_batch();
 
 // For exiting a bthread.
 class ExitException : public std::exception {
@@ -46,35 +67,6 @@ public:
     }
 private:
     void* _value;
-};
-
-// Refer to https://rigtorp.se/isatomic/, On the modern CPU microarchitectures
-// (Skylake and Zen 2) AVX/AVX2 128b/256b aligned loads and stores are atomic
-// even though Intel and AMD officially doesn’t guarantee this.
-// On X86, SSE instructions can ensure atomic loads and stores.
-// Starting from Armv8.4-A, neon can ensure atomic loads and stores.
-// Otherwise, use mutex to guarantee atomicity.
-class AtomicInteger128 {
-public:
-    struct BAIDU_CACHELINE_ALIGNMENT Value {
-        int64_t v1;
-        int64_t v2;
-    };
-
-    AtomicInteger128() = default;
-    explicit AtomicInteger128(Value value) : _value(value) {}
-
-    Value load() const;
-    Value load_unsafe() const {
-        return _value;
-    }
-
-    void store(Value value);
-
-private:
-    Value _value{};
-    // Used to protect `_cpu_time_stat' when __x86_64__, __ARM_NEON, and __riscv is not defined.
-    FastPthreadMutex _mutex;
 };
 
 // Thread-local group of tasks.
@@ -95,8 +87,8 @@ public:
 
     // Create task `fn(arg)' with attributes `attr' in this TaskGroup, put the
     // identifier into `tid'. Schedule the new thread to run.
-    //   Called from worker: start_background<false>
-    //   Called from non-worker: start_background<true>
+    //   Called from a worker of this tag: start_background<false>
+    //   Called from another tag or a non-worker: start_background<true>
     // Return 0 on success, errno otherwise.
     template <bool REMOTE>
     int start_background(bthread_t* __restrict tid,
@@ -126,7 +118,7 @@ public:
     
     // Suspend caller for at least |timeout_us| microseconds.
     // If |timeout_us| is 0, this function does nothing.
-    // If |group| is NULL or current thread is non-bthread, call usleep(3)
+    // If |group| is nullptr or current thread is non-bthread, call usleep(3)
     // instead. This function does not create thread-local TaskGroup.
     // Returns: 0 on success, -1 otherwise and errno is set.
     static int usleep(TaskGroup** pg, uint64_t timeout_us);
@@ -185,7 +177,7 @@ public:
     // Flush tasks pushed to rq but signalled.
     void flush_nosignal_tasks();
 
-    // Push a bthread into the runqueue from another non-worker thread.
+    // Push a bthread into this group's remote runqueue.
     void ready_to_run_remote(TaskMeta* meta, bool nosignal = false);
     void flush_nosignal_tasks_remote_locked(butil::Mutex& locked_mutex);
     void flush_nosignal_tasks_remote();
@@ -235,66 +227,83 @@ friend class TaskControl;
 
     // Last scheduling time, task type and cumulated CPU time.
     class CPUTimeStat {
-        static constexpr int64_t LAST_SCHEDULING_TIME_MASK = 0x7FFFFFFFFFFFFFFFLL;
-        static constexpr int64_t TASK_TYPE_MASK = 0x8000000000000000LL;
     public:
-        CPUTimeStat() : _last_run_ns_and_type(0), _cumulated_cputime_ns(0) {}
-        CPUTimeStat(AtomicInteger128::Value value)
-            : _last_run_ns_and_type(value.v1), _cumulated_cputime_ns(value.v2) {}
+        CPUTimeStat() : CPUTimeStat(0, 0, false) {}
 
-        // Convert to AtomicInteger128::Value for atomic operations.
-        explicit operator AtomicInteger128::Value() const {
-            return {_last_run_ns_and_type, _cumulated_cputime_ns};
+        CPUTimeStat(int64_t last_run_ns, int64_t cumulated_cputime_ns, bool main_task)
+            : _cumulated_cputime_ns(cumulated_cputime_ns)
+            , _last_run_ns(last_run_ns)
+            , _main_task(main_task) {}
+
+        CPUTimeStat(const CPUTimeStat& other)
+            : CPUTimeStat(other.last_run_ns(),
+                          other.cumulated_cputime_ns(),
+                          other.is_main_task()) {}
+
+        CPUTimeStat& operator=(const CPUTimeStat& other) {
+            if (this != &other) {
+                _last_run_ns.store(other.last_run_ns(),
+                                   butil::memory_order_relaxed);
+                _cumulated_cputime_ns.store(other.cumulated_cputime_ns(),
+                                            butil::memory_order_relaxed);
+                _main_task.store(other.is_main_task(), butil::memory_order_relaxed);
+            }
+            return *this;
         }
 
         void set_last_run_ns(int64_t last_run_ns, bool main_task) {
-            _last_run_ns_and_type = (last_run_ns & LAST_SCHEDULING_TIME_MASK) |
-                                    (static_cast<int64_t>(main_task) << 63);
+            _last_run_ns.store(last_run_ns, butil::memory_order_relaxed);
+            _main_task.store(main_task, butil::memory_order_relaxed);
         }
         int64_t last_run_ns() const {
-            return _last_run_ns_and_type & LAST_SCHEDULING_TIME_MASK;
-        }
-        int64_t last_run_ns_and_type() const {
-            return _last_run_ns_and_type;
+            return _last_run_ns.load(butil::memory_order_relaxed);
         }
 
         bool is_main_task() const {
-            return _last_run_ns_and_type & TASK_TYPE_MASK;
+            return _main_task.load(butil::memory_order_relaxed);
         }
 
         void add_cumulated_cputime_ns(int64_t cputime_ns, bool main_task) {
             if (main_task) {
                 return;
             }
-            _cumulated_cputime_ns += cputime_ns;
+
+            _cumulated_cputime_ns.store(cumulated_cputime_ns() + cputime_ns,
+                                        butil::memory_order_relaxed);
         }
         int64_t cumulated_cputime_ns() const {
-            return _cumulated_cputime_ns;
+            return _cumulated_cputime_ns.load(butil::memory_order_relaxed);
         }
 
     private:
-        // The higher bit for task type, main task is 1, otherwise 0.
-        // Lowest 63 bits for last scheduling time.
-        int64_t _last_run_ns_and_type;
-        // Cumulated CPU time in nanoseconds.
-        int64_t _cumulated_cputime_ns;
+        // Cumulated non-main-task elapsed time in nanoseconds.
+        butil::atomic<int64_t> _cumulated_cputime_ns;
+        butil::atomic<int64_t> _last_run_ns;
+        butil::atomic<bool> _main_task;
     };
 
     class AtomicCPUTimeStat {
     public:
         CPUTimeStat load() const {
-            return  _cpu_time_stat.load();
+            return _seqlock.load([&]() -> CPUTimeStat {
+                return _stat;
+            });
         }
-        CPUTimeStat load_unsafe() const {
-            return _cpu_time_stat.load_unsafe();
+        // For the owning writer only, with no concurrent writes. Copies fields
+        // with relaxed atomic loads but skips sequence validation.
+        CPUTimeStat load_for_writer() const {
+            return _stat;
         }
 
-        void store(CPUTimeStat cpu_time_stat) {
-            _cpu_time_stat.store(AtomicInteger128::Value(cpu_time_stat));
+        void store(const CPUTimeStat& stat) {
+            _seqlock.store([this, &stat]() {
+                _stat = stat;
+            });
         }
 
     private:
-        AtomicInteger128 _cpu_time_stat;
+        CPUTimeStat _stat;
+        butil::Seqlock<> _seqlock;
     };
 
     // You shall use TaskControl::create_group to create new instance.
@@ -346,32 +355,40 @@ friend class TaskControl;
         return g->_main_tid == tid;
     }
 
-    TaskMeta* _cur_meta{NULL};
+    // Only the owning worker updates _nsignaled and _nswitch. Writers to
+    // _remote_nsignaled hold _remote_rq._mutex. With writers serialized,
+    // relaxed loads and stores allow concurrent sampling without an atomic RMW.
+    static void add_to_counter(butil::atomic<int64_t>& counter, int64_t delta) {
+        int64_t old = counter.load(butil::memory_order_relaxed);
+        counter.store(old + delta, butil::memory_order_relaxed);
+    }
+
+    TaskMeta* _cur_meta{nullptr};
     
     // the control that this group belongs to
-    TaskControl* _control{NULL};
-    int _num_nosignal{0};
-    int _nsignaled{0};
+    TaskControl* _control{nullptr};
+    int64_t _num_nosignal{0};
+    butil::atomic<int64_t> _nsignaled{0};
     AtomicCPUTimeStat _cpu_time_stat;
     // last thread cpu clock
     int64_t _last_cpu_clock_ns{0};
 
-    size_t _nswitch{0};
-    RemainedFn _last_context_remained{NULL};
-    void* _last_context_remained_arg{NULL};
+    butil::atomic<int64_t> _nswitch{0};
+    RemainedFn _last_context_remained{nullptr};
+    void* _last_context_remained_arg{nullptr};
 
-    ParkingLot* _pl{NULL};
+    ParkingLot* _pl{nullptr};
 #ifndef BTHREAD_DONT_SAVE_PARKING_STATE
     ParkingLot::State _last_pl_state;
 #endif
     size_t _steal_seed{butil::fast_rand()};
     size_t _steal_offset{prime_offset(_steal_seed)};
-    ContextualStack* _main_stack{NULL};
+    ContextualStack* _main_stack{nullptr};
     bthread_t _main_tid{INVALID_BTHREAD};
     WorkStealingQueue<bthread_t> _rq;
     RemoteTaskQueue _remote_rq;
-    int _remote_num_nosignal{0};
-    int _remote_nsignaled{0};
+    int64_t _remote_num_nosignal{0};  // Protected by _remote_rq._mutex.
+    butil::atomic<int64_t> _remote_nsignaled{0};
 
     int _sched_recursive_guard{0};
     // tag of this taskgroup

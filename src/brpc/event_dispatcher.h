@@ -20,6 +20,7 @@
 #define BRPC_EVENT_DISPATCHER_H
 
 #include <gflags/gflags_declare.h>          // DECLARE_bool
+#include "butil/atomicops.h"                 // butil::atomic
 #include "butil/macros.h"                     // DISALLOW_COPY_AND_ASSIGN
 #include "bthread/types.h"                   // bthread_t, bthread_attr_t
 #include "brpc/versioned_ref_with_id.h"
@@ -63,7 +64,7 @@ class IOEventData : public VersionedRefWithId<IOEventData> {
 public:
     explicit IOEventData(Forbidden f)
         : VersionedRefWithId<IOEventData>(f)
-        , _options{ NULL, NULL, NULL } {}
+        , _options{ nullptr, nullptr, nullptr } {}
 
     DISALLOW_COPY_AND_ASSIGN(IOEventData);
 
@@ -103,7 +104,7 @@ public:
     virtual ~EventDispatcher();
 
     // Start this dispatcher in a bthread.
-    // Use |*thread_attr| (if it's not NULL) as the attribute to
+    // Use |*thread_attr| (if it's not nullptr) as the attribute to
     // create bthreads running user callbacks.
     // Returns 0 on success, -1 otherwise.
     virtual int Start(const bthread_attr_t* thread_attr);
@@ -179,8 +180,8 @@ private:
     // The epoll/kqueue fd to watch events.
     int _event_dispatcher_fd;
 
-    // false unless Stop() is called.
-    volatile bool _stop;
+    // Set by Stop() to request shutdown.
+    butil::atomic<bool> _stop;
 
     // identifier of hosting bthread
     bthread_t _tid;

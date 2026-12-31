@@ -38,12 +38,6 @@ ifeq ($(SYSTEM),Darwin)
     SOEXT = dylib
 endif
 
-#required by butil/crc32.cc to boost performance for 10x
-ifeq ($(shell test $(GCC_VERSION) -ge 40400; echo $$?),0)
-  ifeq ($(shell uname -p),i386)  #note: i386 is processor family type, not the 32-bit x86 arch
-    CXXFLAGS+=-msse4 -msse4.2
-  endif
-endif
 # RISC-V specific optimizations
 ifeq ($(shell uname -m),riscv64)
   CXXFLAGS+=-march=rv64gc
@@ -122,6 +116,7 @@ BUTIL_SOURCES = \
     src/butil/strings/string_number_conversions.cc \
     src/butil/strings/string_split.cc \
     src/butil/strings/string_piece.cc \
+    src/butil/string_compare_rvv.cc \
     src/butil/strings/string_util.cc \
     src/butil/strings/string_util_constants.cc \
     src/butil/strings/stringprintf.cc \
@@ -202,10 +197,22 @@ JSON2PB_DIRS = src/json2pb
 JSON2PB_SOURCES = $(foreach d,$(JSON2PB_DIRS),$(wildcard $(addprefix $(d)/*,$(SRCEXTS))))
 JSON2PB_OBJS = $(addsuffix .o, $(basename $(JSON2PB_SOURCES))) 
 
-BRPC_DIRS = src/brpc src/brpc/details src/brpc/builtin src/brpc/policy src/brpc/policy/mysql src/brpc/rdma
+BRPC_DIRS = src/brpc src/brpc/details src/brpc/builtin src/brpc/handshake src/brpc/policy src/brpc/policy/mysql src/brpc/rdma
+ifeq ($(WITH_FLATBUFFERS),1)
+BRPC_DIRS += src/brpc/flatbuffers
+endif
+ifeq ($(WITH_URMA),1)
+BRPC_DIRS += src/brpc/urma
+endif
 THRIFT_SOURCES = $(foreach d,$(BRPC_DIRS),$(wildcard $(addprefix $(d)/thrift*,$(SRCEXTS))))
 EXCLUDE_SOURCES = $(foreach d,$(BRPC_DIRS),$(wildcard $(addprefix $(d)/event_dispatcher_*,$(SRCEXTS))))
 BRPC_SOURCES_ALL = $(foreach d,$(BRPC_DIRS),$(wildcard $(addprefix $(d)/*,$(SRCEXTS))))
+ifeq ($(URMA_USE_MOCK),0)
+BRPC_SOURCES_ALL := $(filter-out src/brpc/urma/mock_urma.cpp,$(BRPC_SOURCES_ALL))
+endif
+ifneq ($(WITH_FLATBUFFERS),1)
+BRPC_SOURCES_ALL := $(filter-out src/brpc/policy/flatbuffers_protocol.cpp,$(BRPC_SOURCES_ALL))
+endif
 BRPC_SOURCES = $(filter-out $(THRIFT_SOURCES) $(EXCLUDE_SOURCES), $(BRPC_SOURCES_ALL))
 BRPC_PROTOS = $(filter %.proto,$(BRPC_SOURCES))
 BRPC_CFAMILIES = $(filter-out %.proto %.pb.cc,$(BRPC_SOURCES))
@@ -232,13 +239,26 @@ PROTOS=$(BRPC_PROTOS) src/idl_options.proto
 .PHONY:all
 all:  protoc-gen-mcpack libbrpc.a libbrpc.$(SOEXT) output/include output/lib output/bin
 
+FB_META_H = src/brpc/policy/flatbuffers_rpc_meta_generated.h
+ifeq ($(WITH_FLATBUFFERS),1)
+$(FB_META_H): src/brpc/policy/flatbuffers_rpc_meta.fbs config.mk $(FLATC)
+	@set -e; tmp=$$(mktemp -d "$(@D)/.flatc.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(FLATC) --cpp -o "$$tmp" $<; \
+	mv -f "$$tmp/$(@F)" $@
+
+src/brpc/flatbuffers/message.o src/brpc/flatbuffers/message.dbg.o: config.mk
+src/brpc/policy/flatbuffers_protocol.o \
+src/brpc/policy/flatbuffers_protocol.dbg.o output/include: $(FB_META_H)
+endif
+
 .PHONY:debug
 debug: test/libbrpc.dbg.$(SOEXT) test/libbvar.dbg.a
 
 .PHONY:clean
 clean:
 	@echo "> Cleaning"
-	rm -rf src/mcpack2pb/generator.o protoc-gen-mcpack libbrpc.a libbrpc.$(SOEXT) $(OBJS) output/include output/lib output/bin $(PROTOS:.proto=.pb.h) $(PROTOS:.proto=.pb.cc)
+	rm -rf src/mcpack2pb/generator.o protoc-gen-mcpack libbrpc.a libbrpc.$(SOEXT) $(OBJS) output/include output/lib output/bin $(FB_META_H) $(PROTOS:.proto=.pb.h) $(PROTOS:.proto=.pb.cc)
 
 .PHONY:clean_debug
 clean_debug:

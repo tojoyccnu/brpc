@@ -16,10 +16,16 @@
 // under the License.
 
 #include <gtest/gtest.h>
+#include <thread>
 
+#include <bthread/bthread.h>
 #include <bthread/execution_queue.h>
 #include <bthread/sys_futex.h>
 #include <bthread/countdown_event.h>
+#include "bthread/task_group.h"
+#include "bthread/task_meta.h"
+#include "butil/shared_object.h"
+#include "butil/thread_local.h"
 #include "butil/time.h"
 #include "butil/fast_rand.h"
 #include "gperftools_helper.h"
@@ -37,12 +43,12 @@ struct LongIntTask {
     long value;
     bthread::CountdownEvent* event;
     LongIntTask(long v)
-        : value(v), event(NULL)
+        : value(v), event(nullptr)
     {}
     LongIntTask(long v, bthread::CountdownEvent* e)
         : value(v), event(e)
     {}
-    LongIntTask() : value(0), event(NULL) {}
+    LongIntTask() : value(0), event(nullptr) {}
 };
 
 int add(void* meta, bthread::TaskIterator<LongIntTask> &iter) {
@@ -85,6 +91,202 @@ TEST_F(ExecutionQueueTest, single_thread) {
     for (int i = 0; i < 2; ++i) {
         test_single_thread(i);
     }
+}
+
+struct ExecutionHandoffState {
+    unsigned next = 0;
+    unsigned mismatches = 0;
+};
+
+int check_execution_handoff(void* meta, bthread::TaskIterator<unsigned>& iter) {
+    auto* state = static_cast<ExecutionHandoffState*>(meta);
+    for (; iter; ++iter) {
+        state->mismatches += (state->next != *iter);
+        ++state->next;
+    }
+    return 0;
+}
+
+class InlineExecutor : public bthread::Executor {
+public:
+    int submit(void* (*fn)(void*), void* args) override {
+        fn(args);
+        return 0;
+    }
+};
+
+TEST_F(ExecutionQueueTest, idle_owner_handoff) {
+    InlineExecutor executor;
+    // Keep the stop task synchronous too, isolating queue ownership transfer
+    // from synchronization in the bthread scheduler.
+    bthread::ExecutionQueueOptions options;
+    options.executor = &executor;
+    ExecutionHandoffState state;
+    bthread::ExecutionQueueId<unsigned> id;
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &id, &options, check_execution_handoff, &state));
+    const unsigned rounds = 1000;
+    butil::atomic<unsigned> turn(0);
+    bool succeeded[2] = {true, true};
+    std::thread producers[2];
+    for (unsigned p = 0; p < 2; ++p) {
+        producers[p] = std::thread([&, p] {
+            // Retain the reference so per-task reference counting cannot
+            // provide synchronization between successive executors.
+            auto queue = bthread::execution_queue_address(id);
+            for (unsigned i = 0; i < rounds; ++i) {
+                // Alternate empty-queue executions without publishing the
+                // callback state. The queue must do that, including in TSan.
+                while (turn.load(butil::memory_order_relaxed) != p) {
+                    std::this_thread::yield();
+                }
+                succeeded[p] &= (queue->execute(
+                    2 * i + p, &bthread::TASK_OPTIONS_INPLACE, nullptr) == 0);
+                turn.store(1 - p, butil::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& producer : producers) {
+        producer.join();
+    }
+    ASSERT_EQ(0, bthread::execution_queue_stop(id));
+    ASSERT_EQ(0, bthread::execution_queue_join(id));
+    EXPECT_TRUE(succeeded[0]);
+    EXPECT_TRUE(succeeded[1]);
+    EXPECT_EQ(2 * rounds, state.next);
+    EXPECT_EQ(0u, state.mismatches);
+}
+
+TEST_F(ExecutionQueueTest, pthread_join_after_slot_reuse) {
+    // Stop inline so the next start takes the same thread-local pool slot.
+    InlineExecutor executor;
+    bthread::ExecutionQueueOptions options;
+    options.executor = &executor;
+    bthread::ExecutionQueueId<LongIntTask> old_id;
+    int64_t result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &old_id, &options, add, &result));
+    ASSERT_EQ(0, bthread::execution_queue_stop(old_id));
+
+    options.executor = nullptr;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<LongIntTask> id;
+    ASSERT_EQ(0, bthread::execution_queue_start(&id, &options, add, &result));
+    EXPECT_EQ(static_cast<uint32_t>(old_id.value),
+              static_cast<uint32_t>(id.value));
+    EXPECT_NE(old_id.value, id.value);
+    ASSERT_EQ(0, bthread::execution_queue_execute(id, 1));
+
+    bthread::CountdownEvent joined;
+    std::thread joiner([&] {
+        EXPECT_EQ(0, bthread::execution_queue_join(old_id));
+        joined.signal();
+    });
+    EXPECT_EQ(0, joined.timed_wait(butil::seconds_from_now(2)));
+    EXPECT_EQ(0, bthread::execution_queue_stop(id));
+    joiner.join();
+    EXPECT_EQ(0, bthread::execution_queue_join(id));
+    EXPECT_EQ(1, result);
+}
+
+void WaitForWaiter(bthread_t tid) {
+    auto* meta = bthread::TaskGroup::address_meta(tid);
+    const int64_t deadline = butil::cpuwide_time_us() + 5000000L;
+    while (meta->current_waiter.load(butil::memory_order_acquire) == nullptr &&
+           butil::cpuwide_time_us() < deadline) {
+        bthread_usleep(1000);
+    }
+    EXPECT_NE(nullptr, meta->current_waiter.load(butil::memory_order_acquire));
+}
+
+struct ConcurrentJoinArgs {
+    bthread::ExecutionQueueId<LongIntTask> id;
+    int64_t* result;
+};
+
+void* concurrent_join_bthread(void* arg) {
+    auto* args = static_cast<ConcurrentJoinArgs*>(arg);
+    EXPECT_EQ(0, bthread::execution_queue_join(args->id));
+    EXPECT_EQ("0", bvar::Variable::describe_exposed(
+        "bthread_execq_active_count"));
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(42, *args->result);
+    return nullptr;
+}
+
+TEST_F(ExecutionQueueTest, pthread_concurrent_join) {
+    bthread::ExecutionQueueOptions options;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<LongIntTask> id;
+    int64_t result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(&id, &options, add, &result));
+    ASSERT_EQ(0, bthread::execution_queue_execute(id, 42));
+    ConcurrentJoinArgs args{id, &result};
+    bthread_t joiners[2];
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, bthread_start_background(
+            &joiners[i], nullptr, concurrent_join_bthread, &args));
+    }
+    for (bthread_t tid : joiners) {
+        WaitForWaiter(tid);
+    }
+    EXPECT_EQ(0, bthread::execution_queue_stop(id));
+    for (bthread_t tid : joiners) {
+        EXPECT_EQ(0, bthread_join(tid, nullptr));
+    }
+    EXPECT_EQ(0, bthread::execution_queue_join(id));
+}
+
+struct PthreadStopContext : public butil::SharedObject {
+    const pthread_t caller = pthread_self();
+    bthread::CountdownEvent exited;
+};
+
+void signal_pthread_exit(void* arg) {
+    auto* ctx = static_cast<PthreadStopContext*>(arg);
+    ctx->exited.signal();
+    ctx->RemoveRefManually();
+}
+
+int check_pthread_stop(void* meta, bthread::TaskIterator<int>& iter) {
+    EXPECT_TRUE(iter.is_queue_stopped());
+    auto* ctx = static_cast<PthreadStopContext*>(meta);
+    if (pthread_equal(pthread_self(), ctx->caller)) {
+        ADD_FAILURE() << "Stop callback ran synchronously on the caller";
+        signal_pthread_exit(ctx);
+        return 0;
+    }
+#if defined(OS_LINUX)
+    pthread_attr_t attr;
+    EXPECT_EQ(0, pthread_getattr_np(pthread_self(), &attr));
+    int state;
+    EXPECT_EQ(0, pthread_attr_getdetachstate(&attr, &state));
+    EXPECT_EQ(PTHREAD_CREATE_DETACHED, state);
+    pthread_attr_destroy(&attr);
+#endif
+    const int rc = butil::thread_atexit(signal_pthread_exit, ctx);
+    EXPECT_EQ(0, rc);
+    if (rc != 0) {
+        signal_pthread_exit(ctx);
+    }
+    return rc;
+}
+
+TEST_F(ExecutionQueueTest, pthread_stop_without_join) {
+    bthread::ExecutionQueueOptions options;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<int> id;
+    butil::intrusive_ptr<PthreadStopContext> ctx(new PthreadStopContext);
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &id, &options, check_pthread_stop, ctx.get()));
+    // Keep the callback's reference even if the test times out before it runs.
+    ctx->AddRefManually();
+    const int rc = bthread::execution_queue_stop(id);
+    if (rc != 0) {
+        ctx->RemoveRefManually();
+    }
+    ASSERT_EQ(0, rc);
+    EXPECT_EQ(0, ctx->exited.timed_wait(butil::seconds_from_now(5)));
 }
 
 class RValue {
@@ -150,6 +352,47 @@ TEST_F(ExecutionQueueTest, rvalue) {
     }
 }
 
+class CopyMoveTask {
+public:
+    explicit CopyMoveTask(int value) : _value(value), _moved(false) {}
+
+    CopyMoveTask(const CopyMoveTask& rhs)
+        : _value(rhs._value), _moved(false) {}
+
+    CopyMoveTask(CopyMoveTask&& rhs) noexcept
+        : _value(rhs._value), _moved(false) {
+        rhs._moved = true;
+    }
+
+    int value() const { return _value; }
+    bool moved() const { return _moved; }
+
+private:
+    int _value;
+    bool _moved;
+};
+
+int add(void* meta, bthread::TaskIterator<CopyMoveTask>& iter) {
+    int* result = static_cast<int*>(meta);
+    for (; iter; ++iter) {
+        *result += iter->value();
+    }
+    return 0;
+}
+
+TEST_F(ExecutionQueueTest, lvalue_is_copied) {
+    bthread::ExecutionQueueId<CopyMoveTask> queue_id;
+    int result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(&queue_id, nullptr,
+                                                add, &result));
+    CopyMoveTask task(42);
+    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, task));
+    EXPECT_FALSE(task.moved());
+    ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
+    ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
+    EXPECT_EQ(42, result);
+}
+
 struct PushArg {
     bthread::ExecutionQueueId<LongIntTask> id {0};
     butil::atomic<int64_t> total_num {0};
@@ -166,7 +409,7 @@ void* push_thread(void *arg) {
     timer.start();
     int num = 0;
     bthread::CountdownEvent e;
-    LongIntTask t(num, pa->wait_task_completed ? &e : NULL);
+    LongIntTask t(num, pa->wait_task_completed ? &e : nullptr);
     if (pa->wait_task_completed) {
         e.reset(1);
     }
@@ -182,7 +425,7 @@ void* push_thread(void *arg) {
     pa->expected_value.fetch_add(sum, butil::memory_order_relaxed);
     pa->total_num.fetch_add(num);
     pa->total_time.fetch_add(timer.n_elapsed());
-    return NULL;
+    return nullptr;
 }
 
 void* push_thread_which_addresses_execq(void *arg) {
@@ -203,7 +446,7 @@ void* push_thread_which_addresses_execq(void *arg) {
     pa->expected_value.fetch_add(sum, butil::memory_order_relaxed);
     pa->total_num.fetch_add(num);
     pa->total_time.fetch_add(timer.n_elapsed());
-    return NULL;
+    return nullptr;
 }
 
 void test_performance(bool use_pthread) {
@@ -227,12 +470,12 @@ void test_performance(bool use_pthread) {
     pa.stopped = false;
     ProfilerStart("execq.prof");
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_create(&threads[i], NULL, &push_thread_which_addresses_execq, &pa);
+        pthread_create(&threads[i], nullptr, &push_thread_which_addresses_execq, &pa);
     }
     usleep(500 * 1000);
     ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], nullptr);
     }
     ProfilerStop();
     ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
@@ -253,12 +496,12 @@ void test_performance(bool use_pthread) {
     pa.stopped = false;
     ProfilerStart("execq_id.prof");
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_create(&threads[i], NULL, &push_thread, &pa);
+        pthread_create(&threads[i], nullptr, &push_thread, &pa);
     }
     usleep(500 * 1000);
     ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], nullptr);
     }
     ProfilerStop();
     ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
@@ -335,7 +578,7 @@ void test_execute_urgent(bool use_pthread) {
     pa.stopped = false;
     pa.wait_task_completed = true;
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_create(&threads[i], NULL, &push_thread, &pa);
+        pthread_create(&threads[i], nullptr, &push_thread, &pa);
     }
     g_suspending = false;
     usleep(1000);
@@ -354,7 +597,7 @@ void test_execute_urgent(bool use_pthread) {
     pa.stopped = true;
     ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], nullptr);
     }
     LOG(INFO) << "result=" << result;
     ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
@@ -419,7 +662,7 @@ void* push_thread_with_id(void* arg) {
     for (int i = 0; i < 100000; ++i) {
         bthread::execution_queue_execute(id, ((long)thread_id << 32) | i);
     }
-    return NULL;
+    return nullptr;
 }
 
 int check_order(void* meta, bthread::TaskIterator<LongIntTask>& iter) {
@@ -451,10 +694,10 @@ void test_multi_threaded_order(bool use_pthread) {
                                                 check_order, &disorder_times));
     pthread_t threads[12];
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_create(&threads[i], NULL, &push_thread_with_id, (void *)queue_id.value);
+        pthread_create(&threads[i], nullptr, &push_thread_with_id, (void *)queue_id.value);
     }
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], nullptr);
     }
     ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
     ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
@@ -513,7 +756,7 @@ void *run_first_tasks(void* arg) {
     task.thread_id = pthread_self();
     EXPECT_EQ(0, bthread::execution_queue_execute(
         queue_id, task, &bthread::TASK_OPTIONS_INPLACE));
-    return NULL;
+    return nullptr;
 }
 
 int stuck_and_check_running_thread(void* arg, bthread::TaskIterator<InPlaceTask>& iter) {
@@ -526,7 +769,7 @@ int stuck_and_check_running_thread(void* arg, bthread::TaskIterator<InPlaceTask>
         futex->store(1);
         bthread::futex_wake_private(futex, 1);
         while (futex->load() != 2) {
-            bthread::futex_wait_private(futex, 1, NULL);
+            bthread::futex_wait_private(futex, 1, nullptr);
         }
         ++iter;
         EXPECT_FALSE(iter);
@@ -553,9 +796,9 @@ void test_should_start_new_thread_on_more_tasks(bool use_pthread) {
                                                 stuck_and_check_running_thread,
                                                 (void*)&futex));
     pthread_t thread;
-    ASSERT_EQ(0, pthread_create(&thread, NULL, run_first_tasks, (void*)queue_id.value));
+    ASSERT_EQ(0, pthread_create(&thread, nullptr, run_first_tasks, (void*)queue_id.value));
     while (futex.load() != 1) {
-        bthread::futex_wait_private(&futex, 0, NULL);
+        bthread::futex_wait_private(&futex, 0, nullptr);
     }
     for (size_t i = 0; i < 100; ++i) {
         InPlaceTask task;
@@ -584,7 +827,7 @@ void* inplace_push_thread(void* arg) {
         bthread::execution_queue_execute(id, ((long)thread_id << 32) | i,
                                          &bthread::TASK_OPTIONS_INPLACE);
     }
-    return NULL;
+    return nullptr;
 }
 
 void test_inplace_and_order(bool use_pthread) {
@@ -602,10 +845,10 @@ void test_inplace_and_order(bool use_pthread) {
                                                 check_order, &disorder_times));
     pthread_t threads[12];
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_create(&threads[i], NULL, &inplace_push_thread, (void *)queue_id.value);
+        pthread_create(&threads[i], nullptr, &inplace_push_thread, (void *)queue_id.value);
     }
     for (size_t i = 0; i < ARRAY_SIZE(threads); ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], nullptr);
     }
     ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
     ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
@@ -657,14 +900,14 @@ void test_cancel(bool use_pthread) {
                                                 add_with_suspend2, &result));
     g_suspending = false;
     bthread::TaskHandle handle0;
-    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, -100, NULL, &handle0));
+    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, -100, nullptr, &handle0));
     while (!g_suspending) {
         usleep(10);
     }
     ASSERT_EQ(1, bthread::execution_queue_cancel(handle0));
     ASSERT_EQ(1, bthread::execution_queue_cancel(handle0));
     bthread::TaskHandle handle1;
-    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, 100, NULL, &handle1));
+    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, 100, nullptr, &handle1));
     ASSERT_EQ(0, bthread::execution_queue_cancel(handle1));
     g_suspending = false;
     ASSERT_EQ(-1, bthread::execution_queue_cancel(handle1));
@@ -686,7 +929,7 @@ struct CancelSelf {
 int cancel_self(void* /*meta*/, bthread::TaskIterator<CancelSelf*>& iter) {
 
     for (; iter; ++iter) {
-        while ((*iter)->handle == NULL) {
+        while ((*iter)->handle == nullptr) {
             usleep(10);
         }
         EXPECT_EQ(1, bthread::execution_queue_cancel(*(*iter)->handle.load()));
@@ -706,11 +949,11 @@ void test_cancel_self(bool use_pthread) {
         LOG(INFO) << "================ bthread ================";
     }
     ASSERT_EQ(0, bthread::execution_queue_start(&queue_id, &options,
-                                                cancel_self, NULL));
+                                                cancel_self, nullptr));
     CancelSelf task;
-    task.handle = NULL;
+    task.handle = nullptr;
     bthread::TaskHandle handle;
-    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, &task, NULL, &handle));
+    ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, &task, nullptr, &handle));
     task.handle.store(&handle);
     ASSERT_EQ(0, bthread::execution_queue_stop(queue_id));
     ASSERT_EQ(0, bthread::execution_queue_join(queue_id));
@@ -768,7 +1011,7 @@ void test_random_cancel(bool use_pthread) {
     m.succ_times.store(0);
     m.fail_times.store(0);
     m.race_times.store(0);
-    ASSERT_EQ(0, bthread::execution_queue_start(&queue_id, NULL,
+    ASSERT_EQ(0, bthread::execution_queue_start(&queue_id, nullptr,
                                                 add_with_cancel, &m));
     int64_t expected = 0;
     for (int i = 0; i < 100000; ++i) {
@@ -776,7 +1019,7 @@ void test_random_cancel(bool use_pthread) {
         AddTask t;
         t.value = i;
         t.cancel_task = false;
-        ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, t, NULL, &h));
+        ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, t, nullptr, &h));
         const int r = butil::fast_rand_less_than(4);
         expected += i;
         if (r == 0) {
@@ -787,7 +1030,7 @@ void test_random_cancel(bool use_pthread) {
             t.cancel_task = true;
             t.cancel_value = i;
             t.handle = h;
-            ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, t, NULL));
+            ASSERT_EQ(0, bthread::execution_queue_execute(queue_id, t, nullptr));
         } else if (r == 2) {
             t.cancel_task = true;
             t.cancel_value = i;

@@ -20,7 +20,9 @@
 // Date: Tue Jul 10 17:40:58 CST 2012
 
 #include <sys/types.h>
+#include <limits.h>                         // INT_MAX
 #include <stddef.h>                         // size_t
+#include <algorithm>                        // std::min
 #include <gflags/gflags.h>
 #include "butil/compat.h"                   // OS_MACOSX
 #include "butil/macros.h"                   // ARRAY_SIZE
@@ -50,12 +52,12 @@ namespace bthread {
 
 // Global span function pointers for bthread lifecycle tracing.
 // These are set by brpc layer via bthread_set_span_funcs().
-void* (*g_create_bthread_span)() = NULL;
-void (*g_rpcz_parent_span_dtor)(void*) = NULL;
-void (*g_end_bthread_span)() = NULL;
+void* (*g_create_bthread_span)() = nullptr;
+void (*g_rpcz_parent_span_dtor)(void*) = nullptr;
+void (*g_end_bthread_span)() = nullptr;
 
 static const bthread_attr_t BTHREAD_ATTR_TASKGROUP = {
-    BTHREAD_STACKTYPE_UNKNOWN, 0, NULL, BTHREAD_TAG_INVALID, {0} };
+    BTHREAD_STACKTYPE_UNKNOWN, 0, nullptr, BTHREAD_TAG_INVALID, {0} };
 
 DEFINE_bool(show_bthread_creation_in_vars, false, "When this flags is on, The time "
             "from bthread creation to first run will be recorded and shown in /vars");
@@ -69,59 +71,24 @@ DEFINE_bool(bthread_enable_cpu_clock_stat, false,
             "Enable CPU clock statistics for bthread");
 BUTIL_VALIDATE_GFLAG(bthread_enable_cpu_clock_stat, butil::PassValidate);
 
-BAIDU_VOLATILE_THREAD_LOCAL(TaskGroup*, tls_task_group, NULL);
+BUTIL_THREAD_LOCAL(TaskGroup*, tls_task_group, nullptr);
 // Sync with TaskMeta::local_storage when a bthread is created or destroyed.
 // During running, the two fields may be inconsistent, use tls_bls as the
 // groundtruth.
-BAIDU_VOLATILE_THREAD_LOCAL(LocalStorage, tls_bls, BTHREAD_LOCAL_STORAGE_INITIALIZER);
+BUTIL_THREAD_LOCAL(LocalStorage, tls_bls, BTHREAD_LOCAL_STORAGE_INITIALIZER);
 
 // defined in bthread/key.cpp
 extern void return_keytable(bthread_keytable_pool_t*, KeyTable*);
 
 // [Hacky] This is a special TLS set by bthread-rpc privately... to save
 // overhead of creation keytable, may be removed later.
-BAIDU_VOLATILE_THREAD_LOCAL(void*, tls_unique_user_ptr, NULL);
+BUTIL_THREAD_LOCAL(void*, tls_unique_user_ptr, nullptr);
 
 const TaskStatistics EMPTY_STAT = { 0, 0, 0 };
 
-AtomicInteger128::Value AtomicInteger128::load() const {
-#if __x86_64__ || __ARM_NEON
-    // Supress compiler warning.
-    (void)_mutex;
-#endif // __x86_64__ || __ARM_NEON
-
-#if __x86_64__ || __ARM_NEON
-#ifdef __x86_64__
-    __m128i value = _mm_load_si128(reinterpret_cast<const __m128i*>(&_value));
-#else // __ARM_NEON
-    int64x2_t value = vld1q_s64(reinterpret_cast<const int64_t*>(&_value));
-#endif // __x86_64__
-    return {value[0], value[1]};
-#else // __x86_64__ || __ARM_NEON
-    // RISC-V and other architectures use mutex fallback
-    BAIDU_SCOPED_LOCK(const_cast<FastPthreadMutex&>(_mutex));
-    return _value;
-#endif // __x86_64__ || __ARM_NEON
-}
-
-void AtomicInteger128::store(Value value) {
-#if __x86_64__
-    __m128i v = _mm_load_si128(reinterpret_cast<__m128i*>(&value));
-    _mm_store_si128(reinterpret_cast<__m128i*>(&_value), v);
-#elif __ARM_NEON
-    int64x2_t v = vld1q_s64(reinterpret_cast<int64_t*>(&value));
-    vst1q_s64(reinterpret_cast<int64_t*>(&_value), v);
-#else
-    // RISC-V and other architectures use mutex fallback
-    BAIDU_SCOPED_LOCK(const_cast<FastPthreadMutex&>(_mutex));
-    _value = value;
-#endif // __x86_64__ || __ARM_NEON
-}
-
-
 int TaskGroup::get_attr(bthread_t tid, bthread_attr_t* out) {
     TaskMeta* const m = address_meta(tid);
-    if (m != NULL) {
+    if (m != nullptr) {
         const uint32_t given_ver = get_version(tid);
         BAIDU_SCOPED_LOCK(m->version_lock);
         if (given_ver == *m->version_butex) {
@@ -135,7 +102,7 @@ int TaskGroup::get_attr(bthread_t tid, bthread_attr_t* out) {
 
 void TaskGroup::set_stopped(bthread_t tid) {
     TaskMeta* const m = address_meta(tid);
-    if (m != NULL) {
+    if (m != nullptr) {
         const uint32_t given_ver = get_version(tid);
         BAIDU_SCOPED_LOCK(m->version_lock);
         if (given_ver == *m->version_butex) {
@@ -146,7 +113,7 @@ void TaskGroup::set_stopped(bthread_t tid) {
 
 bool TaskGroup::is_stopped(bthread_t tid) {
     TaskMeta* const m = address_meta(tid);
-    if (m != NULL) {
+    if (m != nullptr) {
         const uint32_t given_ver = get_version(tid);
         BAIDU_SCOPED_LOCK(m->version_lock);
         if (given_ver == *m->version_butex) {
@@ -187,7 +154,9 @@ static double get_cumulated_cputime_from_this(void* arg) {
 
 int64_t TaskGroup::cumulated_cputime_ns() const {
     CPUTimeStat cpu_time_stat = _cpu_time_stat.load();
-    // Add the elapsed time of running bthread.
+    // Add elapsed time only for a running non-main task. cpuwide_time_ns()
+    // advances while the worker is parked, so including the main task would
+    // count idle waiting as worker usage.
     int64_t cumulated_cputime_ns = cpu_time_stat.cumulated_cputime_ns();
     if (!cpu_time_stat.is_main_task()) {
         cumulated_cputime_ns += butil::cpuwide_time_ns() - cpu_time_stat.last_run_ns();
@@ -224,7 +193,7 @@ void TaskGroup::run_main_task() {
     }
     // Don't forget to add elapse of last wait_task.
     current_task()->stat.cputime_ns +=
-        butil::cpuwide_time_ns() - _cpu_time_stat.load_unsafe().last_run_ns();
+        butil::cpuwide_time_ns() - _cpu_time_stat.load_for_writer().last_run_ns();
 }
 
 TaskGroup::TaskGroup(TaskControl* c)
@@ -237,7 +206,7 @@ TaskGroup::~TaskGroup() {
         TaskMeta* m = address_meta(_main_tid);
         CHECK(_main_stack == m->stack);
 #ifdef BUTIL_USE_ASAN
-        _main_stack->storage.bottom = NULL;
+        _main_stack->storage.bottom = nullptr;
         _main_stack->storage.stacksize = 0;
 #endif // BUTIL_USE_ASAN
         return_stack(m->release_stack());
@@ -265,7 +234,7 @@ int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
         LOG(ERROR) << "Fail to get pthread attributes: " << berror(rc);
         return rc;
     }
-    void* stack_lowest = NULL;
+    void* stack_lowest = nullptr;
     rc = pthread_attr_getstack(&attr, &stack_lowest, &stack_size);
     if (0 != rc) {
         LOG(ERROR) << "Fail to get pthread stack: " << berror(rc);
@@ -280,45 +249,33 @@ int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
 #endif // BUTIL_USE_ASAN
 
 int TaskGroup::init(size_t runqueue_capacity) {
-    if (_rq.init(runqueue_capacity) != 0) {
-        LOG(FATAL) << "Fail to init _rq";
-        return -1;
-    }
-    if (_remote_rq.init(runqueue_capacity / 2) != 0) {
-        LOG(FATAL) << "Fail to init _remote_rq";
-        return -1;
-    }
+    RELEASE_ASSERT(_rq.init(runqueue_capacity) == 0);
+    RELEASE_ASSERT(_remote_rq.init(runqueue_capacity / 2) == 0);
 
 #ifdef BUTIL_USE_ASAN
-    void* stack_addr = NULL;
+    void* stack_addr = nullptr;
     size_t stack_size = 0;
-    if (0 != PthreadAttrGetStack(stack_addr, stack_size)) {
-        return -1;
-    }
+    RELEASE_ASSERT(0 == PthreadAttrGetStack(stack_addr, stack_size));
 #endif // BUTIL_USE_ASAN
 
-    ContextualStack* stk = get_stack(STACK_TYPE_MAIN, NULL);
-    if (NULL == stk) {
-        LOG(FATAL) << "Fail to get main stack container";
-        return -1;
-    }
+    ContextualStack* stk = get_stack(STACK_TYPE_MAIN, nullptr);
+    RELEASE_ASSERT(nullptr != stk);
     butil::ResourceId<TaskMeta> slot;
     TaskMeta* m = butil::get_resource<TaskMeta>(&slot);
-    if (NULL == m) {
-        LOG(FATAL) << "Fail to get TaskMeta";
-        return -1;
-    }
+    RELEASE_ASSERT(nullptr != m);
     m->sleep_failed = false;
     m->stop = false;
     m->interrupted = false;
     m->about_to_quit = false;
-    m->fn = NULL;
-    m->arg = NULL;
+    m->fn = nullptr;
+    m->arg = nullptr;
     m->local_storage = LOCAL_STORAGE_INIT;
     m->cpuwide_start_ns = butil::cpuwide_time_ns();
     m->stat = EMPTY_STAT;
     m->attr = BTHREAD_ATTR_TASKGROUP;
-    m->tid = make_tid(*m->version_butex, slot);
+    auto version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
+    m->tid = make_tid(static_cast<uint32_t>(
+        version->load(butil::memory_order_relaxed)), slot);
     m->set_stack(stk);
 
 #ifdef BUTIL_USE_ASAN
@@ -342,8 +299,8 @@ int TaskGroup::init(size_t runqueue_capacity) {
 #ifdef BUTIL_USE_ASAN
 void TaskGroup::asan_task_runner(intptr_t) {
     // This is a new thread, and it doesn't have the fake stack yet. ASan will
-    // create it lazily, for now just pass NULL.
-    internal::FinishSwitchFiber(NULL);
+    // create it lazily, for now just pass nullptr.
+    internal::FinishSwitchFiber(nullptr);
     task_runner(0);
 }
 #endif // BUTIL_USE_ASAN
@@ -351,7 +308,7 @@ void TaskGroup::asan_task_runner(intptr_t) {
 void TaskGroup::task_runner(intptr_t skip_remained) {
     // NOTE: tls_task_group is volatile since tasks are moved around
     //       different groups.
-    TaskGroup* g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+    TaskGroup* g = tls_task_group();
 #ifdef BRPC_BTHREAD_TRACER
     TaskTracer::set_running_status(g->tid(), g->_cur_meta);
 #endif // BRPC_BTHREAD_TRACER
@@ -359,9 +316,9 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
     if (!skip_remained) {
         while (g->_last_context_remained) {
             RemainedFn fn = g->_last_context_remained;
-            g->_last_context_remained = NULL;
+            g->_last_context_remained = nullptr;
             fn(g->_last_context_remained_arg);
-            g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+            g = tls_task_group();
         }
 
 #ifndef NDEBUG
@@ -422,29 +379,29 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
         // which allocates bthread-local stream arrays via bthread_setspecific).
         // If span cleanup ran after keytable cleanup, such allocations would
         // re-populate the keytable and never be reclaimed, causing memory leak.
-        LocalStorage* tls_bls_ptr = BAIDU_GET_PTR_VOLATILE_THREAD_LOCAL(tls_bls);
+        LocalStorage* tls_bls_ptr = bthread::tls_bls_ptr();
         if (tls_bls_ptr->rpcz_parent_span && g_rpcz_parent_span_dtor) {
             g_rpcz_parent_span_dtor(tls_bls_ptr->rpcz_parent_span);
-            tls_bls_ptr = BAIDU_GET_PTR_VOLATILE_THREAD_LOCAL(tls_bls);
-            tls_bls_ptr->rpcz_parent_span = NULL;
-            m->local_storage.rpcz_parent_span = NULL;
+            tls_bls_ptr = bthread::tls_bls_ptr();
+            tls_bls_ptr->rpcz_parent_span = nullptr;
+            m->local_storage.rpcz_parent_span = nullptr;
         }
 
         // Clean tls variables, must be done before changing version_butex
         // otherwise another thread just joined this thread may not see side
         // effects of destructing tls variables.
         KeyTable* kt = tls_bls_ptr->keytable;
-        if (kt != NULL) {
+        if (kt != nullptr) {
             return_keytable(m->attr.keytable_pool, kt);
             // After deletion: tls may be set during deletion.
-            tls_bls_ptr = BAIDU_GET_PTR_VOLATILE_THREAD_LOCAL(tls_bls);
-            tls_bls_ptr->keytable = NULL;
-            m->local_storage.keytable = NULL; // optional
+            tls_bls_ptr = bthread::tls_bls_ptr();
+            tls_bls_ptr->keytable = nullptr;
+            m->local_storage.keytable = nullptr; // optional
         }
 
         // During running the function in TaskMeta and deleting the KeyTable in
         // return_KeyTable, the group is probably changed.
-        g =  BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+        g = tls_task_group();
 
         // Increase the version and wake up all joiners, if resulting version
         // is 0, change it to 1 to make bthread_t never be 0. Any access
@@ -458,9 +415,17 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
 #ifdef BRPC_BTHREAD_TRACER
             tracing = TaskTracer::set_end_status_unsafe(m);
 #endif // BRPC_BTHREAD_TRACER
-            if (0 == ++*m->version_butex) {
-                ++*m->version_butex;
+            // Bump the version with a release store so that it pairs with the
+            // acquire load in TaskGroup::join(): all memory writes made by this
+            // bthread become visible to the joining thread. Atomic access also
+            // avoids data races with the lock-free reads in join() and exists().
+            auto* version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
+            uint32_t next_version = static_cast<uint32_t>(
+                version->load(butil::memory_order_relaxed)) + 1;
+            if (0 == next_version) {
+                ++next_version;
             }
+            version->store(static_cast<int>(next_version), butil::memory_order_release);
         }
         butex_wake_except(m->version_butex, 0);
 
@@ -486,10 +451,10 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
 void TaskGroup::_release_last_context(void* arg) {
     TaskMeta* m = static_cast<TaskMeta*>(arg);
     if (m->stack_type() != STACK_TYPE_PTHREAD) {
-        return_stack(m->release_stack()/*may be NULL*/);
+        return_stack(m->release_stack()/*may be nullptr*/);
     } else {
         // it's _main_stack, don't return.
-        m->set_stack(NULL);
+        m->set_stack(nullptr);
     }
     return_resource(get_slot(m->tid));
 }
@@ -506,29 +471,33 @@ int TaskGroup::start_foreground(TaskGroup** pg,
     const bthread_attr_t using_attr = (attr ? *attr : BTHREAD_ATTR_NORMAL);
     butil::ResourceId<TaskMeta> slot;
     TaskMeta* m = butil::get_resource(&slot);
-    if (BAIDU_UNLIKELY(NULL == m)) {
+    if (BAIDU_UNLIKELY(nullptr == m)) {
         return ENOMEM;
     }
-    CHECK(m->current_waiter.load(butil::memory_order_relaxed) == NULL);
+    CHECK(m->current_waiter.load(butil::memory_order_relaxed) == nullptr);
     m->sleep_failed = false;
     m->stop = false;
     m->interrupted = false;
     m->about_to_quit = false;
     m->fn = fn;
     m->arg = arg;
-    CHECK(m->stack == NULL);
+    CHECK(m->stack == nullptr);
     m->attr = using_attr;
     m->local_storage = LOCAL_STORAGE_INIT;
     if (using_attr.flags & BTHREAD_INHERIT_SPAN) {
         if (g_create_bthread_span) {
             m->local_storage.rpcz_parent_span = g_create_bthread_span();
+            // The span callback may suspend and resume on a different worker.
+            *pg = tls_task_group();
         } else {
-            m->local_storage.rpcz_parent_span = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls).rpcz_parent_span;
+            m->local_storage.rpcz_parent_span = tls_bls().rpcz_parent_span;
         }
     }
     m->cpuwide_start_ns = start_ns;
     m->stat = EMPTY_STAT;
-    m->tid = make_tid(*m->version_butex, slot);
+    auto version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
+    m->tid = make_tid(static_cast<uint32_t>(
+        version->load(butil::memory_order_relaxed)), slot);
 
     TaskGroup* g = *pg;
     m->priority_index = g->_cur_meta->priority_index;
@@ -548,7 +517,7 @@ int TaskGroup::start_foreground(TaskGroup** pg,
         g->ready_to_run(m, using_attr.flags & BTHREAD_NOSIGNAL);
     } else {
         // NOSIGNAL affects current task, not the new task.
-        RemainedFn fn = NULL;
+        RemainedFn fn = nullptr;
         auto& cur_attr = g->_cur_meta->attr;
         if (g->_control->_enable_priority_queue && cur_attr.flags & BTHREAD_GLOBAL_PRIORITY) {
             fn = priority_to_run;
@@ -578,44 +547,51 @@ int TaskGroup::start_background(bthread_t* __restrict th,
     const bthread_attr_t using_attr = (attr ? *attr : BTHREAD_ATTR_NORMAL);
     butil::ResourceId<TaskMeta> slot;
     TaskMeta* m = butil::get_resource(&slot);
-    if (BAIDU_UNLIKELY(NULL == m)) {
+    if (BAIDU_UNLIKELY(nullptr == m)) {
         return ENOMEM;
     }
-    CHECK(m->current_waiter.load(butil::memory_order_relaxed) == NULL);
+    CHECK(m->current_waiter.load(butil::memory_order_relaxed) == nullptr);
     m->sleep_failed = false;
     m->stop = false;
     m->interrupted = false;
     m->about_to_quit = false;
     m->fn = fn;
     m->arg = arg;
-    CHECK(m->stack == NULL);
+    CHECK(m->stack == nullptr);
     m->attr = using_attr;
     m->local_storage = LOCAL_STORAGE_INIT;
+    TaskGroup* g = this;
     if (using_attr.flags & BTHREAD_INHERIT_SPAN) {
         if (g_create_bthread_span) {
             m->local_storage.rpcz_parent_span = g_create_bthread_span();
+            // Follow the caller after migration only for local submissions.
+            if (!REMOTE) {
+                g = tls_task_group();
+            }
         } else {
-            m->local_storage.rpcz_parent_span = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls).rpcz_parent_span;
+            m->local_storage.rpcz_parent_span = tls_bls().rpcz_parent_span;
         }
     }
     m->cpuwide_start_ns = start_ns;
     m->stat = EMPTY_STAT;
-    m->tid = make_tid(*m->version_butex, slot);
-    m->priority_index = _cur_meta->priority_index;
+    auto* version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
+    m->tid = make_tid(static_cast<uint32_t>(
+        version->load(butil::memory_order_relaxed)), slot);
+    m->priority_index = REMOTE ? -1 : g->_cur_meta->priority_index;
     *th = m->tid;
     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
         LOG(INFO) << "Started bthread " << m->tid;
     }
-    m->attr.tag = tag();
-    _control->_nbthreads << 1;
-    _control->tag_nbthreads(tag()) << 1;
+    m->attr.tag = g->tag();
+    g->_control->_nbthreads << 1;
+    g->_control->tag_nbthreads(g->tag()) << 1;
 #ifdef BRPC_BTHREAD_TRACER
-    _control->_task_tracer.set_status(TASK_STATUS_CREATED, m);
+    g->_control->_task_tracer.set_status(TASK_STATUS_CREATED, m);
 #endif // BRPC_BTHREAD_TRACER
     if (REMOTE) {
-        ready_to_run_remote(m, (using_attr.flags & BTHREAD_NOSIGNAL));
+        g->ready_to_run_remote(m, (using_attr.flags & BTHREAD_NOSIGNAL));
     } else {
-        ready_to_run(m, (using_attr.flags & BTHREAD_NOSIGNAL));
+        g->ready_to_run(m, (using_attr.flags & BTHREAD_NOSIGNAL));
     }
     return 0;
 }
@@ -637,28 +613,30 @@ int TaskGroup::join(bthread_t tid, void** return_value) {
         return EINVAL;
     }
     TaskMeta* m = address_meta(tid);
-    if (BAIDU_UNLIKELY(NULL == m)) {
+    if (BAIDU_UNLIKELY(nullptr == m)) {
         // The bthread is not created yet, this join is definitely wrong.
         return EINVAL;
     }
-    TaskGroup* g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
-    if (g != NULL && g->current_tid() == tid) {
+    TaskGroup* g = tls_task_group();
+    if (g != nullptr && g->current_tid() == tid) {
         // joining self causes indefinite waiting.
         return EINVAL;
     }
     const uint32_t expected_version = get_version(tid);
-    while (*m->version_butex == expected_version) {
-        if (butex_wait(m->version_butex, expected_version, NULL) < 0 &&
+    // Acquire load pairs with the release store performed when the joined
+    // bthread ends (see the version bump above), ensuring all of its memory
+    // writes are visible after join() returns. This matches the semantic
+    // guarantee provided by pthread_join() across supported architectures.
+    auto* version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
+    const int expected_version_int = static_cast<int>(expected_version);
+    while (version->load(butil::memory_order_acquire) == expected_version_int) {
+        if (butex_wait(m->version_butex, expected_version_int, nullptr) < 0 &&
             errno != EWOULDBLOCK && errno != EINTR) {
             return errno;
         }
     }
-    // Ensure all memory writes made by the joined bthread are visible to
-    // the joining thread after join returns. This matches the semantic
-    // guarantee provided by pthread_join() across supported architectures.
-    butil::atomic_thread_fence(butil::memory_order_acquire);
     if (return_value) {
-        *return_value = NULL;
+        *return_value = nullptr;
     }
     return 0;
 }
@@ -666,8 +644,11 @@ int TaskGroup::join(bthread_t tid, void** return_value) {
 bool TaskGroup::exists(bthread_t tid) {
     if (tid != 0) {  // tid of bthread is never 0.
         TaskMeta* m = address_meta(tid);
-        if (m != NULL) {
-            return (*m->version_butex == get_version(tid));
+        if (m != nullptr) {
+            auto version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
+            // Only check liveness; unlike join(), no user data is acquired.
+            return static_cast<uint32_t>(version->load(butil::memory_order_relaxed))
+                == get_version(tid);
         }
     }
     return false;
@@ -698,7 +679,7 @@ void TaskGroup::ending_sched(TaskGroup** pg) {
 
     TaskMeta* const cur_meta = g->_cur_meta;
     TaskMeta* next_meta = address_meta(next_tid);
-    if (next_meta->stack == NULL) {
+    if (next_meta->stack == nullptr) {
         if (next_meta->stack_type() == cur_meta->stack_type()) {
             // Reuse the stack of the current ending task.
             //
@@ -755,11 +736,11 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
 #endif
     // Save errno so that errno is bthread-specific.
     int saved_errno = errno;
-    void* saved_unique_user_ptr = tls_unique_user_ptr;
+    void* saved_unique_user_ptr = tls_unique_user_ptr();
 
     TaskMeta* const cur_meta = g->_cur_meta;
     int64_t now = butil::cpuwide_time_ns();
-    CPUTimeStat cpu_time_stat = g->_cpu_time_stat.load_unsafe();
+    CPUTimeStat cpu_time_stat = g->_cpu_time_stat.load_for_writer();
     int64_t elp_ns = now - cpu_time_stat.last_run_ns();
     cur_meta->stat.cputime_ns += elp_ns;
     // Update cpu_time_stat.
@@ -778,13 +759,13 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
     }
 
     ++cur_meta->stat.nswitch;
-    ++ g->_nswitch;
+    add_to_counter(g->_nswitch, 1);
     // Switch to the task
     if (__builtin_expect(next_meta != cur_meta, 1)) {
         g->_cur_meta = next_meta;
         // Switch tls_bls
-        cur_meta->local_storage = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls);
-        BAIDU_SET_VOLATILE_THREAD_LOCAL(tls_bls, next_meta->local_storage);
+        cur_meta->local_storage = tls_bls();
+        tls_bls() = next_meta->local_storage;
 
         // Logging must be done after switching the local storage, since the logging lib
         // use bthread local storage internally, or will cause memory leak.
@@ -794,7 +775,7 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
                       << next_meta->tid;
         }
 
-        if (cur_meta->stack != NULL) {
+        if (cur_meta->stack != nullptr) {
             if (next_meta->stack != cur_meta->stack) {
                 CheckBthreadScheSafety();
 #ifdef BRPC_BTHREAD_TRACER
@@ -806,7 +787,7 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
                     jump_stack(cur_meta->stack, next_meta->stack);
                 }
                 // probably went to another group, need to assign g again.
-                g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+                g = tls_task_group();
 #ifdef BRPC_BTHREAD_TRACER
                 TaskTracer::set_running_status(g->tid(), g->_cur_meta);
 #endif // BRPC_BTHREAD_TRACER
@@ -831,15 +812,15 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
 
     while (g->_last_context_remained) {
         RemainedFn fn = g->_last_context_remained;
-        g->_last_context_remained = NULL;
+        g->_last_context_remained = nullptr;
         fn(g->_last_context_remained_arg);
-        g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+        g = tls_task_group();
     }
 
     // Restore errno
     errno = saved_errno;
     // tls_unique_user_ptr probably changed.
-    BAIDU_SET_VOLATILE_THREAD_LOCAL(tls_unique_user_ptr, saved_unique_user_ptr);
+    tls_unique_user_ptr() = saved_unique_user_ptr;
 
 #ifndef NDEBUG
     --g->_sched_recursive_guard;
@@ -850,14 +831,19 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
 void TaskGroup::destroy_self() {
     if (_control) {
         _control->_destroy_group(this);
-        _control = NULL;
+        _control = nullptr;
     } else {
         CHECK(false);
     }
 }
 
+// Keep the full batch size for statistics and narrow only the wakeup hint.
+static int to_signal_task_count(int64_t count) {
+    return static_cast<int>(std::min<int64_t>(count, INT_MAX));
+}
 
 void TaskGroup::ready_to_run(TaskMeta* meta, bool nosignal) {
+    DCHECK_EQ(this, tls_task_group());
 #ifdef BRPC_BTHREAD_TRACER
     _control->_task_tracer.set_status(TASK_STATUS_READY, meta);
 #endif // BRPC_BTHREAD_TRACER
@@ -865,19 +851,20 @@ void TaskGroup::ready_to_run(TaskMeta* meta, bool nosignal) {
     if (nosignal) {
         ++_num_nosignal;
     } else {
-        const int additional_signal = _num_nosignal;
+        int64_t count = _num_nosignal + 1;
         _num_nosignal = 0;
-        _nsignaled += 1 + additional_signal;
-        _control->signal_task(1 + additional_signal, _tag);
+        add_to_counter(_nsignaled, count);
+        _control->signal_task(to_signal_task_count(count), _tag);
     }
 }
 
 void TaskGroup::flush_nosignal_tasks() {
-    const int val = _num_nosignal;
-    if (val) {
+    DCHECK_EQ(this, tls_task_group());
+    int64_t count = _num_nosignal;
+    if (count) {
         _num_nosignal = 0;
-        _nsignaled += val;
-        _control->signal_task(val, _tag);
+        add_to_counter(_nsignaled, count);
+        _control->signal_task(to_signal_task_count(count), _tag);
     }
 }
 
@@ -897,35 +884,35 @@ void TaskGroup::ready_to_run_remote(TaskMeta* meta, bool nosignal) {
         ++_remote_num_nosignal;
         _remote_rq._mutex.unlock();
     } else {
-        const int additional_signal = _remote_num_nosignal;
+        int64_t count = _remote_num_nosignal + 1;
         _remote_num_nosignal = 0;
-        _remote_nsignaled += 1 + additional_signal;
+        add_to_counter(_remote_nsignaled, count);
         _remote_rq._mutex.unlock();
-        _control->signal_task(1 + additional_signal, _tag);
+        _control->signal_task(to_signal_task_count(count), _tag);
     }
 }
 
 void TaskGroup::flush_nosignal_tasks_remote_locked(butil::Mutex& locked_mutex) {
-    const int val = _remote_num_nosignal;
-    if (!val) {
+    int64_t count = _remote_num_nosignal;
+    if (!count) {
         locked_mutex.unlock();
         return;
     }
     _remote_num_nosignal = 0;
-    _remote_nsignaled += val;
+    add_to_counter(_remote_nsignaled, count);
     locked_mutex.unlock();
-    _control->signal_task(val, _tag);
+    _control->signal_task(to_signal_task_count(count), _tag);
 }
 
 void TaskGroup::ready_to_run_general(TaskMeta* meta, bool nosignal) {
-    if (BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group) == this) {
+    if (tls_task_group() == this) {
         return ready_to_run(meta, nosignal);
     }
     return ready_to_run_remote(meta, nosignal);
 }
 
 void TaskGroup::flush_nosignal_tasks_general() {
-    if (BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group) == this) {
+    if (tls_task_group() == this) {
         return flush_nosignal_tasks();
     }
     return flush_nosignal_tasks_remote();
@@ -933,13 +920,13 @@ void TaskGroup::flush_nosignal_tasks_general() {
 
 void TaskGroup::ready_to_run_in_worker(void* args_in) {
     ReadyToRunArgs* args = static_cast<ReadyToRunArgs*>(args_in);
-    return BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group)->
+    return tls_task_group()->
         ready_to_run(args->meta, args->nosignal);
 }
 
 void TaskGroup::ready_to_run_in_worker_ignoresignal(void* args_in) {
     ReadyToRunArgs* args = static_cast<ReadyToRunArgs*>(args_in);
-    TaskGroup* g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+    TaskGroup* g = tls_task_group();
 
 #ifdef BRPC_BTHREAD_TRACER
     g->_control->_task_tracer.set_status(TASK_STATUS_READY, args->meta);
@@ -948,16 +935,21 @@ void TaskGroup::ready_to_run_in_worker_ignoresignal(void* args_in) {
 }
 
 void TaskGroup::priority_to_run(void* args_in) {
-    ReadyToRunArgs* args = static_cast<ReadyToRunArgs*>(args_in);
-    TaskGroup* g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+    // Publishing the parent lets another worker resume it immediately and
+    // reuse its stack. Copy the on-stack arguments before enqueueing it.
+    const ReadyToRunArgs args = *static_cast<ReadyToRunArgs*>(args_in);
+    TaskGroup* g = tls_task_group();
 #ifdef BRPC_BTHREAD_TRACER
-    g->_control->_task_tracer.set_status(TASK_STATUS_READY, args->meta);
+    g->_control->_task_tracer.set_status(TASK_STATUS_READY, args.meta);
 #endif // BRPC_BTHREAD_TRACER
-    if (args->meta->priority_index < 0) {
-        return g->push_rq(args->meta->tid);
+    if (args.meta->priority_index < 0) {
+        return g->push_rq(args.meta->tid);
     }
-    return g->control()->push_ed_priority_queue(
-        args->tag, args->meta->priority_index, args->meta->tid);
+    g->control()->push_ed_priority_queue(
+        args.tag, args.meta->priority_index, args.meta->tid);
+
+    add_to_counter(g->_nsignaled, 1);
+    g->control()->signal_task(1, args.tag);
 }
 
 struct SleepArgs {
@@ -968,7 +960,7 @@ struct SleepArgs {
 };
 
 static void ready_to_run_from_timer_thread(void* arg) {
-    CHECK(BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group) == NULL);
+    CHECK(tls_task_group() == nullptr);
     const SleepArgs* e = static_cast<const SleepArgs*>(arg);
     TaskGroup* g = e->group;
     bthread_tag_t tag = g->tag();
@@ -1059,15 +1051,15 @@ int TaskGroup::usleep(TaskGroup** pg, uint64_t timeout_us) {
 bool erase_from_butex_because_of_interruption(ButexWaiter* bw);
 
 static int interrupt_and_consume_waiters(
-    bthread_t tid, ButexWaiter** pw, uint64_t* sleep_id) {
+    bthread_t tid, ButexWaiter** bw, uint64_t* sleep_id) {
     TaskMeta* const m = TaskGroup::address_meta(tid);
-    if (m == NULL) {
+    if (m == nullptr) {
         return EINVAL;
     }
     const uint32_t given_ver = get_version(tid);
     BAIDU_SCOPED_LOCK(m->version_lock);
     if (given_ver == *m->version_butex) {
-        *pw = m->current_waiter.exchange(NULL, butil::memory_order_acquire);
+        *bw = m->current_waiter.exchange(nullptr, butil::memory_order_acquire);
         *sleep_id = m->current_sleep;
         m->current_sleep = 0;  // only one stopper gets the sleep_id
         m->interrupted = true;
@@ -1078,7 +1070,7 @@ static int interrupt_and_consume_waiters(
 
 static int set_butex_waiter(bthread_t tid, ButexWaiter* w) {
     TaskMeta* const m = TaskGroup::address_meta(tid);
-    if (m != NULL) {
+    if (m != nullptr) {
         const uint32_t given_ver = get_version(tid);
         BAIDU_SCOPED_LOCK(m->version_lock);
         if (given_ver == *m->version_butex) {
@@ -1099,7 +1091,7 @@ static int set_butex_waiter(bthread_t tid, ButexWaiter* w) {
 // can't be interrupted.
 int TaskGroup::interrupt(bthread_t tid, TaskControl* c) {
     // Consume current_waiter in the TaskMeta, wake it up then set it back.
-    ButexWaiter* w = NULL;
+    ButexWaiter* w = nullptr;
     uint64_t sleep_id = 0;
     int rc = interrupt_and_consume_waiters(tid, &w, &sleep_id);
     if (rc) {
@@ -1107,10 +1099,10 @@ int TaskGroup::interrupt(bthread_t tid, TaskControl* c) {
     }
     // a bthread cannot wait on a butex and be sleepy at the same time.
     CHECK(!sleep_id || !w);
-    if (w != NULL) {
+    if (w != nullptr) {
         erase_from_butex_because_of_interruption(w);
         // If butex_wait() already wakes up before we set current_waiter back,
-        // the function will spin until current_waiter becomes non-NULL.
+        // the function will spin until current_waiter becomes non-nullptr.
         rc = set_butex_waiter(tid, w);
         if (rc) {
             LOG(FATAL) << "butex_wait should spin until setting back waiter";
@@ -1118,11 +1110,14 @@ int TaskGroup::interrupt(bthread_t tid, TaskControl* c) {
         }
     } else if (sleep_id != 0) {
         if (get_global_timer_thread()->unschedule(sleep_id) == 0) {
-            TaskGroup* g = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_task_group);
+            TaskGroup* g = tls_task_group();
             TaskMeta* m = address_meta(tid);
-            if (g) {
+            if (g && g->tag() == m->attr.tag) {
                 g->ready_to_run(m);
             } else {
+                if (!c && g) {
+                    c = g->control();
+                }
                 if (!c) {
                     return EINVAL;
                 }
@@ -1143,7 +1138,7 @@ void TaskGroup::yield(TaskGroup** pg) {
 void print_task(std::ostream& os, bthread_t tid, bool enable_trace,
                 bool ignore_not_matched = false) {
     TaskMeta* const m = TaskGroup::address_meta(tid);
-    if (m == NULL) {
+    if (m == nullptr) {
         os << "bthread=" << tid << " : never existed\n";
         return;
     }
@@ -1152,8 +1147,8 @@ void print_task(std::ostream& os, bthread_t tid, bool enable_trace,
     bool stop = false;
     bool interrupted = false;
     bool about_to_quit = false;
-    void* (*fn)(void*) = NULL;
-    void* arg = NULL;
+    void* (*fn)(void*) = nullptr;
+    void* arg = nullptr;
     bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
     bool has_tls = false;
     int64_t cpuwide_start_ns = 0;

@@ -27,7 +27,7 @@ extern "C" int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < kMinInputLength || size > kMaxInputLength){
-        return 1;
+        return 0;
     }
 
     std::string input(reinterpret_cast<const char*>(data), size);
@@ -36,9 +36,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     buf.append(input);
 
     brpc::Socket* sock = get_fuzz_socket();
-    if (sock == NULL) {
+    if (sock == nullptr) {
         return 0;
     }
-    brpc::policy::ParseSofaMessage(&buf, sock, false, NULL);
+    brpc::policy::ParseSofaMessage(&buf, sock, false, nullptr);
     return 0;
 }

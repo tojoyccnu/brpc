@@ -66,6 +66,7 @@ void SetDefaultBlockSize(size_t block_size);
 // IOBuf is [NOT thread-safe]. Modifying a same IOBuf from different threads
 // simultaneously is unsafe and likely to crash.
 class IOBuf {
+friend struct IOBufPrivateAccessor;
 friend class IOBufAsZeroCopyInputStream;
 friend class IOBufAsZeroCopyOutputStream;
 friend class IOBufBytesIterator;
@@ -80,7 +81,7 @@ public:
     // can't directly use `struct iovec' here because we also need to access the
     // reference counter(nshared) in Block*
     struct BlockRef {
-        // NOTICE: first bit of `offset' is shared with BigView::start
+        // The first SmallView offset shares all 32 bits with BigView::magic.
         uint32_t offset;
         uint32_t length;
         Block* block;
@@ -331,7 +332,7 @@ public:
     // Get `n' front-side bytes with minimum copying. Length of `aux_buffer'
     // must not be less than `n'.
     // Returns:
-    //   NULL            -  n is greater than length()
+    //   nullptr            -  n is greater than length()
     //   aux_buffer      -  n bytes are copied into aux_buffer
     //   internal buffer -  the bytes are stored continuously in the internal
     //                      buffer, no copying is needed. This function does not
@@ -341,7 +342,7 @@ public:
     // If n == 0 and buffer is empty, return value is undefined.
     const void* fetch(void* aux_buffer, size_t n) const;
     // Fetch one character from front side.
-    // Returns pointer to the character, NULL on empty.
+    // Returns pointer to the character, nullptr on empty.
     const void* fetch1() const;
 
     // Remove all data
@@ -425,10 +426,14 @@ protected:
     const BlockRef& _ref_at(size_t i) const;
 
     // Get pointer to n-th BlockRef(counting from front)
-    // If i is out-of-range, NULL is returned.
+    // If i is out-of-range, nullptr is returned.
     const BlockRef* _pref_at(size_t i) const;
 
-private:    
+private:
+    // Block capacities are strictly below UINT32_MAX, so a valid SmallView
+    // offset can never have the all-ones bit pattern of this tag.
+    static constexpr int32_t BIG_VIEW_MAGIC = -1;
+
     union {
         BigView _bv;
         SmallView _sv;
@@ -454,8 +459,8 @@ inline bool operator!=(const butil::IOBuf& b1, const butil::IOBuf& b2)
 // Typically used as the buffer to store bytes from sockets.
 class IOPortal : public IOBuf {
 public:
-    IOPortal() : _block(NULL) { }
-    IOPortal(const IOPortal& rhs) : IOBuf(rhs), _block(NULL) { } 
+    IOPortal() : _block(nullptr) { }
+    IOPortal(const IOPortal& rhs) : IOBuf(rhs), _block(nullptr) { }
     ~IOPortal();
     IOPortal& operator=(const IOPortal& rhs);
         
@@ -531,8 +536,17 @@ public:
     size_t copy_to(void* data, size_t n);
 
     // Fetch one character.
-    // Returns pointer to the character, NULL on empty
+    // Returns pointer to the character, nullptr on empty
     const void* fetch1();
+
+    // Peek n bytes without consuming them. Return a pointer into the backing
+    // block when contiguous, otherwise copy into aux_buffer (at least n bytes).
+    // A pointer into the block borrows its storage. It is valid only until
+    // the IOBuf is modified (including append) or the cutter advances or
+    // is destroyed.
+    // Return nullptr on insufficient data, leaving aux_buffer unchanged.
+    // For n == 0, return aux_buffer without accessing the buffer.
+    const void* fetch(void* aux_buffer, size_t n) const;
 
     // Pop n bytes from front side
     // Returns bytes popped.
@@ -541,8 +555,15 @@ public:
     // Uncut bytes
     size_t remaining_bytes() const;
 
+    // Peek n contiguous bytes without copying or advancing the cursor.
+    // Return a borrowed pointer with the same lifetime as fetch()'s block
+    // pointer, or nullptr if the bytes span blocks or there are too few.
+    // For n == 0, return a non-null pointer to an empty range.
+    const void* fetch_contiguous_bytes(size_t n) const;
+
 private:
     size_t slower_copy_to(void* data, size_t n);
+    bool ensure_readable_ref();
     bool load_next_ref();
 
 private:
@@ -665,7 +686,7 @@ public:
     // `buf' must outlive this stream and must not be modified while the
     // stream is in use.
     explicit IOBufInputStream(const IOBuf& buf)
-        : std::istream(NULL), _sb(buf) {
+        : std::istream(nullptr), _sb(buf) {
         rdbuf(&_sb);
     }
 
@@ -758,11 +779,11 @@ class IOBufOutputStream : public std::ostream {
 public:
     // `buf' must outlive this stream.
     explicit IOBufOutputStream(IOBuf& buf)
-        : std::ostream(NULL), _sb(buf) {
+        : std::ostream(nullptr), _sb(buf) {
         rdbuf(&_sb);
     }
     IOBufOutputStream(IOBuf& buf, uint32_t block_size)
-        : std::ostream(NULL), _sb(buf, block_size) {
+        : std::ostream(nullptr), _sb(buf, block_size) {
         rdbuf(&_sb);
     }
 

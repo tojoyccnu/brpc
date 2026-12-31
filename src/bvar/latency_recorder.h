@@ -33,6 +33,10 @@ typedef Window<IntRecorder, SERIES_IN_SECOND> RecorderWindow;
 typedef Window<Maxer<int64_t>, SERIES_IN_SECOND> MaxWindow;
 typedef Window<Percentile, SERIES_IN_SECOND> PercentileWindow;
 
+// Round |dval| up with probability equal to its fractional part. |random|
+// must be in [0, 1); keeping it explicit makes the rule deterministic to test.
+int64_t double_to_random_int(double dval, double random);
+
 // NOTE: Always use int64_t in the interfaces no matter what the impl. is.
 
 class CDF : public Variable {
@@ -66,7 +70,7 @@ protected:
     PassiveStatus<int64_t> _latency_999;  // 99.9%
     PassiveStatus<int64_t> _latency_9999; // 99.99%
     CDF _latency_cdf;
-    PassiveStatus<Vector<int64_t, 4> > _latency_percentiles;
+    PassiveStatus<FixedVector<int64_t, 4> > _latency_percentiles;
 };
 } // namespace detail
 
@@ -128,7 +132,7 @@ public:
     { return _latency_window.get_value().get_average_int(); }
 
     // Get p1/p2/p3/99.9-ile latencies in recent window_size-to-ctor seconds.
-    Vector<int64_t, 4> latency_percentiles() const;
+    FixedVector<int64_t, 4> latency_percentiles() const;
 
     // Get the max latency in recent window_size-to-ctor seconds.
     int64_t max_latency() const { return _max_latency_window.get_value(); }
@@ -145,6 +149,14 @@ public:
     // Get |ratio|-ile latency in recent |window_size| seconds
     // E.g. 0.99 means 99%-ile
     int64_t latency_percentile(double ratio) const;
+
+    // The composite metric contract, see bvar/variable.h
+    // The five metrics below are five families of their own: nothing ties
+    // an average latency to a qps the way a bucket is tied to its count.
+    static const std::vector<MetricFamily>& list_metric_families();
+    bool dump_samples(Dumper* dumper, size_t family_index,
+                      const std::string& name,
+                      butil::StringPiece labels) const;
 
     // Get name of a sub-bvar.
     const std::string& latency_name() const { return _latency_window.name(); }

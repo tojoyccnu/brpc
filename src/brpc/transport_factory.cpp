@@ -16,37 +16,66 @@
 // under the License.
 
 #include "brpc/transport_factory.h"
-#include "brpc/tcp_transport.h"
+#include "brpc/adapter_transport.h"
+#include "brpc/handshake/rdma_handshake.h"
+#include "brpc/handshake/ubshm_handshake.h"
 #include "brpc/rdma_transport.h"
+#include "brpc/ubshm_transport.h"
+#include "brpc/urma_transport.h"
 
 namespace brpc {
-int TransportFactory::ContextInitOrDie(SocketMode mode, bool serverOrNot, const void* _options) {
+
+int TransportFactory::ContextInitOrDie(
+    SocketMode mode, bool server_or_not, const void* options) {
     if (mode == SOCKET_MODE_TCP) {
         return 0;
     }
-#if BRPC_WITH_RDMA
-    else if (mode == SOCKET_MODE_RDMA) {
-        return RdmaTransport::ContextInitOrDie(serverOrNot, _options);
+#if BRPC_WITH_URMA
+    if (mode == SOCKET_MODE_URMA) {
+        return UrmaTransport::ContextInitOrDie(server_or_not, options);
     }
 #endif
-    else {
-        LOG(ERROR) << "unknown transport type  " << mode;
-        return 1;
+#if BRPC_WITH_RDMA
+    if (mode == SOCKET_MODE_RDMA) {
+        return RdmaTransport::ContextInitOrDie(server_or_not, options);
     }
+#endif
+#if BRPC_WITH_UBRING
+    if (mode == SOCKET_MODE_UBRING) {
+        return UBShmTransport::ContextInitOrDie(server_or_not, options);
+    }
+#endif
+    LOG(ERROR) << "Unknown transport type " << mode;
+    return 1;
 }
 
 std::unique_ptr<Transport> TransportFactory::CreateTransport(SocketMode mode) {
     if (mode == SOCKET_MODE_TCP) {
-        return std::unique_ptr<TcpTransport>(new TcpTransport());
+        return std::make_unique<TcpTransport>();
     }
-#if BRPC_WITH_RDMA
-    else if (mode == SOCKET_MODE_RDMA) {
-        return std::unique_ptr<RdmaTransport>(new RdmaTransport());
+#if BRPC_WITH_URMA
+    if (mode == SOCKET_MODE_URMA) {
+        return std::make_unique<UrmaTransport>();
     }
 #endif
-    else {
-        LOG(ERROR) << "socket_mode set error";
-        return nullptr;
+#if BRPC_WITH_RDMA
+    if (mode == SOCKET_MODE_RDMA) {
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{},
+            handshake::GetRdmaHandshakeRegistration(),
+            std::make_unique<RdmaTransport>());
     }
+#endif
+#if BRPC_WITH_UBRING
+    if (mode == SOCKET_MODE_UBRING) {
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{},
+            handshake::GetUBShmHandshakeRegistration(),
+            std::make_unique<UBShmTransport>());
+    }
+#endif
+    LOG(ERROR) << "Unknown transport type " << mode;
+    return nullptr;
 }
-} // namespace brpc
+
+}  // namespace brpc

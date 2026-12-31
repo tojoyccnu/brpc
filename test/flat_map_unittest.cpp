@@ -237,12 +237,22 @@ TEST_F(FlatMapTest, seek_by_string_piece) {
     ASSERT_TRUE(m.seek(k2));
     ASSERT_EQ(2, *m.seek(k2));
     butil::StringPiece k3("heheda");
-    ASSERT_TRUE(m.seek(k3) == NULL);
+    ASSERT_TRUE(m.seek(k3) == nullptr);
 }
 
 TEST_F(FlatMapTest, to_lower) {
     for (int c = -128; c < 128; ++c) {
         ASSERT_EQ((char)::tolower(c), butil::ascii_tolower(c)) << "c=" << c;
+    }
+
+    // Real callers (header names, HPACK) reach ascii_tolower with a `char`.
+    // On unsigned-char platforms a byte >= 0x80 promotes to 128..255, which
+    // would index past the +128-biased 256-entry map. Exercise every byte
+    // value as a `char` and check the result against a safe reference; this
+    // trips a buffer-overflow read under ASan without the signed-char fold.
+    for (int i = 0; i < 256; ++i) {
+        const char ch = (char)i;
+        ASSERT_EQ((char)::tolower(i), butil::ascii_tolower(ch)) << "i=" << i;
     }
 
     const size_t input_len = 102;
@@ -341,7 +351,7 @@ TEST_F(FlatMapTest, make_sure_all_methods_compile) {
     ASSERT_EQ(100, m1[1]);
     ASSERT_EQ(3u, m1.size());
     ASSERT_TRUE(m1.seek(3));
-    ASSERT_EQ(NULL, m1.seek(4));
+    ASSERT_EQ(nullptr, m1.seek(4));
     ASSERT_EQ(1u, m1.erase(3));
     ASSERT_EQ(0u, m1.erase(4));
     ASSERT_EQ(2u, m1.size());
@@ -369,7 +379,7 @@ TEST_F(FlatMapTest, make_sure_all_methods_compile) {
     s1.insert(1);
     ASSERT_TRUE(s1.seek(1));
     ASSERT_EQ(2u, s1.size());
-    ASSERT_EQ(NULL, s1.seek(3));
+    ASSERT_EQ(nullptr, s1.seek(3));
     ASSERT_EQ(0u, s1.erase(3));
     ASSERT_EQ(2u, s1.size());
     ASSERT_EQ(1u, s1.erase(2));
@@ -530,8 +540,8 @@ TEST_F(FlatMapTest, fast_iterator) {
     ASSERT_EQ(0, m1.init(1));
     ASSERT_EQ(0, m2.init(16384));
 
-    ASSERT_EQ(NULL, m1._thumbnail);
-    ASSERT_TRUE(NULL != m2._thumbnail);
+    ASSERT_EQ(nullptr, m1._thumbnail);
+    ASSERT_TRUE(nullptr != m2._thumbnail);
 
     const size_t N = 170;
     std::vector<uint64_t> keys;
@@ -606,7 +616,7 @@ typedef butil::FlatMap<uint64_t, uint64_t> PositionHintMap;
 
 static void fill_position_hint_map(PositionHintMap* map,
                                    std::vector<uint64_t>* keys) {
-    srand(time(NULL));
+    srand(time(nullptr));
     const size_t N = 5;
     if (!map->initialized()) {
         ASSERT_EQ(0, map->init(N * 3 / 2, 80));
@@ -655,7 +665,7 @@ TEST_F(FlatMapTest, do_nothing_during_iteration) {
 }
 
 struct RemoveInsertVisitedOnPause {
-    RemoveInsertVisitedOnPause() : keys(NULL), map(NULL) {
+    RemoveInsertVisitedOnPause() : keys(nullptr), map(nullptr) {
         removed_keys.init(32);
         inserted_keys.init(32);
     }
@@ -711,7 +721,7 @@ TEST_F(FlatMapTest, erase_insert_visited_during_iteration) {
 }
 
 struct RemoveHintedOnPause {
-    RemoveHintedOnPause() : map(NULL) {
+    RemoveHintedOnPause() : map(nullptr) {
         removed_keys.init(32);
     }
     void operator()(const PositionHintMap::PositionHint& hint) {
@@ -754,7 +764,7 @@ TEST_F(FlatMapTest, erase_hinted_during_iteration) {
 
 struct RemoveInsertUnvisitedOnPause {
     RemoveInsertUnvisitedOnPause()
-        : keys_out(NULL), all_keys(NULL), map(NULL) {
+        : keys_out(nullptr), all_keys(nullptr), map(nullptr) {
         removed_keys.init(32);
         inserted_keys.init(32);
     }
@@ -879,7 +889,7 @@ TEST_F(FlatMapTest, perf_cmp_with_map_storing_pointers) {
     sum = 0;
     tm.start();
     for (size_t i = 0; i < r.size(); ++i) {
-        sum += (m2.seek(r[i]) != NULL);
+        sum += (m2.seek(r[i]) != nullptr);
     }
     tm.stop();
     LOG(INFO) << "FlatMap takes " << tm.n_elapsed()/r.size();
@@ -963,7 +973,7 @@ TEST_F(FlatMapTest, key_value_are_not_constructed_before_first_insertion) {
     const Key k1 = 1;
     ASSERT_EQ(1, n_con_key);
     ASSERT_EQ(0, n_cp_con_key);
-    ASSERT_EQ(NULL, m.seek(k1));
+    ASSERT_EQ(nullptr, m.seek(k1));
     ASSERT_EQ(0u, m.erase(k1));
     ASSERT_EQ(1, n_con_key);
     ASSERT_EQ(0, n_cp_con_key);
@@ -974,7 +984,7 @@ TEST_F(FlatMapTest, key_value_are_not_constructed_before_first_insertion) {
 TEST_F(FlatMapTest, manipulate_uninitialized_map) {
     butil::FlatMap<int, int> m;
     ASSERT_TRUE(m.initialized());
-    ASSERT_EQ(NULL, m.seek(1));
+    ASSERT_EQ(nullptr, m.seek(1));
     ASSERT_EQ(0u, m.erase(1));
     ASSERT_EQ(0u, m.size());
     ASSERT_TRUE(m.empty());
@@ -1078,7 +1088,7 @@ TEST_F(FlatMapTest, sanity) {
     ASSERT_TRUE(p && *p == 10);
     ASSERT_EQ(0UL, m._pool.count_allocated());
 
-    ASSERT_EQ(NULL, m.seek(k2));
+    ASSERT_EQ(nullptr, m.seek(k2));
 
     // Override
     m[k1] = 100;
@@ -1103,7 +1113,7 @@ TEST_F(FlatMapTest, sanity) {
     p = m.seek(k2);
     ASSERT_TRUE(p && *p == 30);
 
-    ASSERT_EQ(NULL, m.seek(2049));
+    ASSERT_EQ(nullptr, m.seek(2049));
 
     Map::iterator it = m.begin();
     ASSERT_EQ(k1, it->first);
@@ -1118,7 +1128,7 @@ TEST_F(FlatMapTest, sanity) {
     ASSERT_EQ(1UL, m.erase(k1));
     ASSERT_EQ(2UL, m.size());
     ASSERT_FALSE(m.empty());
-    ASSERT_EQ(NULL, m.seek(k1));
+    ASSERT_EQ(nullptr, m.seek(k1));
     ASSERT_EQ(30, *m.seek(k2));
     ASSERT_EQ(20, *m.seek(k3));
     ASSERT_EQ(1UL, m._pool.count_allocated());
@@ -1134,9 +1144,9 @@ TEST_F(FlatMapTest, sanity) {
     m.clear();
     ASSERT_EQ(m.size(), 0ul);
     ASSERT_TRUE(m.empty());
-    ASSERT_EQ(NULL, m.seek(k1));
-    ASSERT_EQ(NULL, m.seek(k2));
-    ASSERT_EQ(NULL, m.seek(k3));
+    ASSERT_EQ(nullptr, m.seek(k1));
+    ASSERT_EQ(nullptr, m.seek(k2));
+    ASSERT_EQ(nullptr, m.seek(k3));
 }
 
 TEST_F(FlatMapTest, random_insert_erase) {
@@ -1187,7 +1197,7 @@ TEST_F(FlatMapTest, random_insert_erase) {
                      it != ref[i].end(); ++it)
                 {
                     Value* p_value = ht[i].seek(it->first);
-                    ASSERT_TRUE (p_value != NULL);
+                    ASSERT_TRUE (p_value != nullptr);
                     ASSERT_EQ (it->second, p_value->x_);
                 }
                 ASSERT_EQ (ht[i].size(), ref[i].size());
@@ -1614,6 +1624,44 @@ TEST_F(FlatMapTest, multi) {
     Bar& g2 = map2[1];
     ASSERT_EQ(&g, &g2);
     ASSERT_EQ(0, g2.x);
+
+    // Erase the first node in a bucket and move the next node to the bucket head.
+    butil::MultiFlatMap<int, std::vector<char>> map3;
+    ASSERT_EQ(0, map3.init(bucket_count));
+
+    ASSERT_NE(nullptr, map3.insert(1, std::vector<char>(64, 'a')));
+    ASSERT_NE(nullptr, map3.insert(same_bucket_key, std::vector<char>(64, 'b')));
+    ASSERT_EQ(1u, map3.erase(1));
+
+    const std::vector<char> *value = map3.seek(same_bucket_key);
+    ASSERT_NE(nullptr, value);
+    ASSERT_EQ(std::vector<char>(64, 'b'), *value);
 }
 
+TEST_F(FlatMapTest, sparse_swap_default_and_dynamic) {
+    butil::SparseFlatMap<int, int> default_map;
+    butil::SparseFlatMap<int, int> dynamic_map;
+    ASSERT_EQ(0, dynamic_map.init(32));
+    dynamic_map[1] = 1;
+
+    default_map.swap(dynamic_map);
+    dynamic_map[2] = 2;
+    dynamic_map.clear();
+
+    ASSERT_NE(default_map.begin(), default_map.end());
+    ASSERT_EQ(1, *default_map.seek(1));
+}
+
+TEST_F(FlatMapTest, sparse_swap_does_not_leave_dangling_thumbnail) {
+    butil::SparseFlatMap<int, int> dynamic_map;
+    ASSERT_EQ(0, dynamic_map.init(32));
+    dynamic_map[1] = 1;
+    {
+        butil::SparseFlatMap<int, int> default_map;
+        default_map.swap(dynamic_map);
+    }
+
+    dynamic_map[2] = 2;
+    ASSERT_EQ(2, *dynamic_map.seek(2));
+}
 }

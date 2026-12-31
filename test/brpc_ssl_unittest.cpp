@@ -20,6 +20,8 @@
 // Date: Sun Jul 13 15:04:18 CST 2014
 
 #include <fstream>
+#include <memory>
+#include <sstream>
 #include <gtest/gtest.h>
 #include <google/protobuf/descriptor.h>
 #include <butil/time.h>
@@ -88,10 +90,79 @@ protected:
     virtual void TearDown() {};
 };
 
+#ifndef USE_MESALINK
+static void MarkCertificateFreed(void*, void* ptr, CRYPTO_EX_DATA*,
+                                 int, long, void*) {
+    if (ptr != nullptr) {
+        *static_cast<bool*>(ptr) = true;
+    }
+}
+
+TEST_F(SSLTest, diagnostic_print_releases_peer_certificate) {
+    bool certificate_freed = false;
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> server_ctx(
+        SSL_CTX_new(SSLv23_method()), SSL_CTX_free);
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> client_ctx(
+        SSL_CTX_new(SSLv23_method()), SSL_CTX_free);
+    ASSERT_TRUE(server_ctx);
+    ASSERT_TRUE(client_ctx);
+    ASSERT_EQ(1, SSL_CTX_use_certificate_chain_file(server_ctx.get(), "cert1.crt"));
+    ASSERT_EQ(1, SSL_CTX_use_PrivateKey_file(
+        server_ctx.get(), "cert1.key", SSL_FILETYPE_PEM));
+    SSL_CTX_set_session_cache_mode(server_ctx.get(), SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_session_cache_mode(client_ctx.get(), SSL_SESS_CACHE_OFF);
+    std::unique_ptr<SSL, decltype(&SSL_free)> server(
+        SSL_new(server_ctx.get()), SSL_free);
+    std::unique_ptr<SSL, decltype(&SSL_free)> client(
+        SSL_new(client_ctx.get()), SSL_free);
+    ASSERT_TRUE(server);
+    ASSERT_TRUE(client);
+    BIO* server_bio = nullptr;
+    BIO* client_bio = nullptr;
+    ASSERT_EQ(1, BIO_new_bio_pair(&server_bio, 0, &client_bio, 0));
+    SSL_set_bio(server.get(), server_bio, server_bio);
+    SSL_set_bio(client.get(), client_bio, client_bio);
+    SSL_set_accept_state(server.get());
+    SSL_set_connect_state(client.get());
+    for (int i = 0; i < 100 &&
+         (!SSL_is_init_finished(client.get()) ||
+          !SSL_is_init_finished(server.get())); ++i) {
+        for (SSL* ssl : {client.get(), server.get()}) {
+            const int rc = SSL_do_handshake(ssl);
+            if (rc != 1) {
+                const int error = SSL_get_error(ssl, rc);
+                ASSERT_TRUE(error == SSL_ERROR_WANT_READ ||
+                            error == SSL_ERROR_WANT_WRITE) << error;
+            }
+        }
+    }
+    ASSERT_TRUE(SSL_is_init_finished(client.get()));
+    ASSERT_TRUE(SSL_is_init_finished(server.get()));
+    std::unique_ptr<X509, decltype(&X509_free)> peer(
+        SSL_get_peer_certificate(client.get()), X509_free);
+    ASSERT_TRUE(peer);
+    static const int index = X509_get_ex_new_index(
+        0, nullptr, nullptr, nullptr, MarkCertificateFreed);
+    ASSERT_GE(index, 0);
+    ASSERT_EQ(1, X509_set_ex_data(peer.get(), index, &certificate_freed));
+    for (int i = 0; i < 10; ++i) {
+        std::ostringstream os;
+        brpc::Print(os, client.get(), "\n");
+        EXPECT_NE(std::string::npos, os.str().find("peer_certificate={"));
+        EXPECT_NE(std::string::npos, os.str().find("subject="));
+    }
+    EXPECT_FALSE(certificate_freed);
+    peer.reset();
+    client.reset();
+    client_ctx.reset();
+    EXPECT_TRUE(certificate_freed);
+}
+#endif  // USE_MESALINK
+
 void* RunClosure(void* arg) {
     google::protobuf::Closure* done = (google::protobuf::Closure*)arg;
     done->Run();
-    return NULL;
+    return nullptr;
 }
 
 void SendMultipleRPC(brpc::Channel* channel, int count) {
@@ -101,7 +172,7 @@ void SendMultipleRPC(brpc::Channel* channel, int count) {
         test::EchoResponse res;
         req.set_message(EXP_REQUEST);
         test::EchoService_Stub stub(channel);
-        stub.Echo(&cntl, &req, &res, NULL);
+        stub.Echo(&cntl, &req, &res, nullptr);
 
         EXPECT_EQ(EXP_RESPONSE, res.message()) << cntl.ErrorText();
     }
@@ -135,7 +206,7 @@ TEST_F(SSLTest, sanity) {
 
         brpc::Controller cntl;
         test::EchoService_Stub stub(&channel);
-        stub.Echo(&cntl, &req, &res, NULL);
+        stub.Echo(&cntl, &req, &res, nullptr);
         EXPECT_EQ(EXP_RESPONSE, res.message()) << cntl.ErrorText();
     }
 
@@ -152,10 +223,10 @@ TEST_F(SSLTest, sanity) {
         for (int i = 0; i < NUM; ++i) {
             google::protobuf::Closure* thrd_func =
                     brpc::NewCallback(SendMultipleRPC, &channel, COUNT);
-            EXPECT_EQ(0, pthread_create(&tids[i], NULL, RunClosure, thrd_func));
+            EXPECT_EQ(0, pthread_create(&tids[i], nullptr, RunClosure, thrd_func));
         }
         for (int i = 0; i < NUM; ++i) {
-            pthread_join(tids[i], NULL);
+            pthread_join(tids[i], nullptr);
         }
     }
     {
@@ -169,10 +240,10 @@ TEST_F(SSLTest, sanity) {
         for (int i = 0; i < NUM; ++i) {
             google::protobuf::Closure* thrd_func =
                     brpc::NewCallback(SendMultipleRPC, &channel, COUNT);
-            EXPECT_EQ(0, pthread_create(&tids[i], NULL, RunClosure, thrd_func));
+            EXPECT_EQ(0, pthread_create(&tids[i], nullptr, RunClosure, thrd_func));
         }
         for (int i = 0; i < NUM; ++i) {
-            pthread_join(tids[i], NULL);
+            pthread_join(tids[i], nullptr);
         }
     }
 
@@ -210,23 +281,96 @@ TEST_F(SSLTest, force_ssl) {
         brpc::Controller cntl;
         test::EchoService_Stub stub(&channel);
         test::EchoResponse res;
-        stub.Echo(&cntl, &req, &res, NULL);
+        stub.Echo(&cntl, &req, &res, nullptr);
         ASSERT_EQ(EXP_RESPONSE, res.message()) << cntl.ErrorText();
     }
 
     {
         brpc::Channel channel;
-        ASSERT_EQ(0, channel.Init("localhost", port, NULL));
+        ASSERT_EQ(0, channel.Init("localhost", port, nullptr));
 
         brpc::Controller cntl;
         test::EchoService_Stub stub(&channel);
         test::EchoResponse res;
-        stub.Echo(&cntl, &req, &res, NULL);
+        stub.Echo(&cntl, &req, &res, nullptr);
         ASSERT_TRUE(cntl.Failed());
     }
 
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+}
+
+void CallServerWithExpectedPeerName(int port, const char* server_address,
+                                    const char* expected_peer_name,
+                                    bool expect_success) {
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.mutable_ssl_options()->verify.verify_mode =
+        brpc::VerifyMode::VERIFY_PEER;
+    options.mutable_ssl_options()->verify.verify_depth = 1;
+    options.mutable_ssl_options()->verify.ca_file_path = "cert1.crt";
+    if (expected_peer_name != nullptr) {
+        options.mutable_ssl_options()->verify.expected_peer_name = expected_peer_name;
+    }
+    std::string url = server_address;
+    url.append(":").append(std::to_string(port));
+    ASSERT_EQ(0, channel.Init(url.c_str(), &options));
+
+    test::EchoRequest req;
+    test::EchoResponse res;
+    req.set_message(EXP_REQUEST);
+    brpc::Controller cntl;
+    test::EchoService_Stub stub(&channel);
+    stub.Echo(&cntl, &req, &res, nullptr);
+    if (expect_success) {
+        EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ(EXP_RESPONSE, res.message());
+    } else {
+        EXPECT_TRUE(cntl.Failed());
+    }
+}
+
+TEST_F(SSLTest, verify_peer_name) {
+    const int port = 8613;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    brpc::CertInfo cert;
+    cert.certificate = "cert1.crt";
+    cert.private_key = "cert1.key";
+    server_options.mutable_ssl_options()->default_cert = cert;
+
+    EchoServiceImpl echo_svc;
+    ASSERT_EQ(0, server.AddService(
+        &echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(port, &server_options));
+
+    CallServerWithExpectedPeerName(port, "https://localhost", nullptr, true);
+    CallServerWithExpectedPeerName(port, "https://127.0.0.1", nullptr, false);
+    CallServerWithExpectedPeerName(
+        port, "https://localhost", "wrong.local", false);
+
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+}
+
+TEST_F(SSLTest, expected_peer_name_requires_peer_verification) {
+    brpc::ChannelSSLOptions options;
+    options.verify.expected_peer_name = "localhost";
+    EXPECT_EQ(nullptr, brpc::CreateClientSSLContext(options));
+
+    options.verify.verify_depth = 1;
+    options.verify.verify_mode = brpc::VerifyMode::VERIFY_NONE;
+    EXPECT_EQ(nullptr, brpc::CreateClientSSLContext(options));
+}
+
+TEST_F(SSLTest, peer_name_verification_capability) {
+#if defined(USE_MESALINK) || \
+    (!defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER < 0x10002000L)
+    EXPECT_FALSE(brpc::SupportsPeerNameVerification());
+#else
+    EXPECT_TRUE(brpc::SupportsPeerNameVerification());
+#endif
 }
 
 void ProcessResponse(brpc::InputMessageBase* msg_base) {
@@ -238,7 +382,7 @@ void ProcessResponse(brpc::InputMessageBase* msg_base) {
     ASSERT_EQ(0, response_meta.error_code()) << response_meta.error_text();
 
     const brpc::CallId cid = { static_cast<uint64_t>(meta.correlation_id()) };
-    brpc::Controller* cntl = NULL;
+    brpc::Controller* cntl = nullptr;
     ASSERT_EQ(0, bthread_id_lock(cid, (void**)&cntl));
     ASSERT_NE(nullptr, cntl);
     ASSERT_TRUE(brpc::ParsePbFromIOBuf(cntl->response(), msg->payload));
@@ -248,14 +392,16 @@ void ProcessResponse(brpc::InputMessageBase* msg_base) {
 TEST_F(SSLTest, connect_on_create) {
     brpc::Protocol dummy_protocol = {
         brpc::policy::ParseRpcMessage, brpc::SerializeRequestDefault,
-        brpc::policy::PackRpcRequest,NULL, ProcessResponse,
-        NULL, NULL, NULL, brpc::CONNECTION_TYPE_ALL, "ssl_ut_baidu"
+        brpc::policy::PackRpcRequest,nullptr, ProcessResponse,
+        nullptr, nullptr, nullptr, brpc::CONNECTION_TYPE_ALL, "ssl_ut_baidu"
     };
-    ASSERT_EQ(0, RegisterProtocol((brpc::ProtocolType)30, dummy_protocol));
+    // Private protocols must not reuse builtin IDs (30 is fb_rpc); use the
+    // last slot of the protocol table.
+    ASSERT_EQ(0, RegisterProtocol((brpc::ProtocolType)127, dummy_protocol));
 
     brpc::InputMessageHandler dummy_handler ={
         dummy_protocol.parse, dummy_protocol.process_response,
-        NULL, NULL, dummy_protocol.name
+        nullptr, nullptr, dummy_protocol.name
     };
     brpc::InputMessenger messenger;
     ASSERT_EQ(0, messenger.AddHandler(dummy_handler));
@@ -305,9 +451,9 @@ TEST_F(SSLTest, connect_on_create) {
         cntl._response = &res;
         const brpc::CallId correlation_id = cntl.call_id();
         brpc::SerializeRequestDefault(&request_body, &cntl, &req);
-        brpc::policy::PackRpcRequest(&request_buf, NULL, correlation_id.value,
+        brpc::policy::PackRpcRequest(&request_buf, nullptr, correlation_id.value,
                                      test::EchoService_Stub::descriptor()->method(0),
-                                     &cntl, request_body, NULL);
+                                     &cntl, request_body, nullptr);
         ASSERT_EQ(0, ptr->Write(&request_buf));
         brpc::Join(correlation_id);
         ASSERT_EQ(EXP_RESPONSE, res.message());
@@ -335,7 +481,7 @@ void CheckCert(const char* cname, const char* cert) {
     ASSERT_EQ(0, brpc::Socket::Address(ids[0], &sock));
 
     X509* x509 = sock->GetPeerCertificate();
-    ASSERT_TRUE(x509 != NULL);
+    ASSERT_TRUE(x509 != nullptr);
     std::vector<std::string> cnames;
     brpc::ExtractHostnames(x509, &cnames);
     ASSERT_EQ(cert, cnames[0]) << x509;
@@ -455,7 +601,7 @@ void* ssl_perf_client(void* arg) {
                   << size * REP / tm.u_elapsed() << "M/s"
                   << ", latency=" << tm.u_elapsed() / REP << "us";
     }
-    return NULL;
+    return nullptr;
 }
 
 void* ssl_perf_server(void* arg) {
@@ -468,23 +614,23 @@ void* ssl_perf_server(void* arg) {
             SSL_read(ssl, buf, size);
         }
     }
-    return NULL;
+    return nullptr;
 }
 
 TEST_F(SSLTest, ssl_perf) {
     const butil::EndPoint ep(butil::IP_ANY, 5961);
     butil::fd_guard listenfd(butil::tcp_listen(ep));
     ASSERT_GT(listenfd, 0);
-    int clifd = tcp_connect(ep, NULL);
+    int clifd = tcp_connect(ep, nullptr);
     ASSERT_GT(clifd, 0);
-    int servfd = accept(listenfd, NULL, NULL);
+    int servfd = accept(listenfd, nullptr, nullptr);
     ASSERT_GT(servfd, 0);
 
     brpc::ChannelSSLOptions opt;
     SSL_CTX* cli_ctx = brpc::CreateClientSSLContext(opt);
     SSL_CTX* serv_ctx =
             brpc::CreateServerSSLContext("cert1.crt", "cert1.key",
-                                         brpc::SSLOptions(), NULL, NULL);
+                                         brpc::SSLOptions(), nullptr, nullptr);
     SSL* cli_ssl = brpc::CreateSSLSession(cli_ctx, 0, clifd, false);
 #if defined(SSL_CTRL_SET_TLSEXT_HOSTNAME) || defined(USE_MESALINK)
     SSL_set_tlsext_host_name(cli_ssl, "localhost");
@@ -492,10 +638,10 @@ TEST_F(SSLTest, ssl_perf) {
     SSL* serv_ssl = brpc::CreateSSLSession(serv_ctx, 0, servfd, true);
     pthread_t cpid;
     pthread_t spid;
-    ASSERT_EQ(0, pthread_create(&cpid, NULL, ssl_perf_client, cli_ssl));
-    ASSERT_EQ(0, pthread_create(&spid, NULL, ssl_perf_server , serv_ssl));
-    ASSERT_EQ(0, pthread_join(cpid, NULL));
-    ASSERT_EQ(0, pthread_join(spid, NULL));
+    ASSERT_EQ(0, pthread_create(&cpid, nullptr, ssl_perf_client, cli_ssl));
+    ASSERT_EQ(0, pthread_create(&spid, nullptr, ssl_perf_server , serv_ssl));
+    ASSERT_EQ(0, pthread_join(cpid, nullptr));
+    ASSERT_EQ(0, pthread_join(spid, nullptr));
 
     SSL_free(cli_ssl);
     SSL_free(serv_ssl);
@@ -511,7 +657,7 @@ TEST_F(SSLTest, ssl_perf) {
 void* tls13_do_handshake(void* arg) {
     SSL* ssl = (SSL*)arg;
     EXPECT_EQ(1, SSL_do_handshake(ssl));
-    return NULL;
+    return nullptr;
 }
 
 TEST_F(SSLTest, tls13_protocol_string) {
@@ -519,9 +665,9 @@ TEST_F(SSLTest, tls13_protocol_string) {
     const butil::EndPoint ep(butil::IP_ANY, 8613);
     butil::fd_guard listenfd(butil::tcp_listen(ep));
     ASSERT_GT(listenfd, 0);
-    int clifd = tcp_connect(ep, NULL);
+    int clifd = tcp_connect(ep, nullptr);
     ASSERT_GT(clifd, 0);
-    int servfd = accept(listenfd, NULL, NULL);
+    int servfd = accept(listenfd, nullptr, nullptr);
     ASSERT_GT(servfd, 0);
 
     brpc::ChannelSSLOptions opt;
@@ -530,7 +676,7 @@ TEST_F(SSLTest, tls13_protocol_string) {
     ASSERT_NE(nullptr, cli_ctx);
     SSL_CTX* serv_ctx =
             brpc::CreateServerSSLContext("cert1.crt", "cert1.key",
-                                         brpc::SSLOptions(), NULL, NULL);
+                                         brpc::SSLOptions(), nullptr, nullptr);
     ASSERT_NE(nullptr, serv_ctx);
     SSL* cli_ssl = brpc::CreateSSLSession(cli_ctx, 0, clifd, false);
 #if defined(SSL_CTRL_SET_TLSEXT_HOSTNAME) || defined(USE_MESALINK)
@@ -541,13 +687,13 @@ TEST_F(SSLTest, tls13_protocol_string) {
     ASSERT_NE(nullptr, serv_ssl);
     pthread_t cpid;
     pthread_t spid;
-    ASSERT_EQ(0, pthread_create(&cpid, NULL, tls13_do_handshake, cli_ssl));
-    ASSERT_EQ(0, pthread_create(&spid, NULL, tls13_do_handshake, serv_ssl));
-    ASSERT_EQ(0, pthread_join(cpid, NULL));
-    ASSERT_EQ(0, pthread_join(spid, NULL));
+    ASSERT_EQ(0, pthread_create(&cpid, nullptr, tls13_do_handshake, cli_ssl));
+    ASSERT_EQ(0, pthread_create(&spid, nullptr, tls13_do_handshake, serv_ssl));
+    ASSERT_EQ(0, pthread_join(cpid, nullptr));
+    ASSERT_EQ(0, pthread_join(spid, nullptr));
 
     const char* version = SSL_get_version(cli_ssl);
-    ASSERT_TRUE(version != NULL);
+    ASSERT_TRUE(version != nullptr);
     EXPECT_STREQ("TLSv1.3", version) << "negotiated protocol=" << version;
 
     SSL_free(cli_ssl);
@@ -564,7 +710,7 @@ TEST_F(SSLTest, tls13_protocol_string) {
     brpc::ChannelSSLOptions opt;
     opt.protocols = "TLSv1.3";
     SSL_CTX* ctx = brpc::CreateClientSSLContext(opt);
-    ASSERT_TRUE(ctx != NULL);
+    ASSERT_TRUE(ctx != nullptr);
     SSL_CTX_free(ctx);
 }
 

@@ -31,6 +31,15 @@
 namespace bvar {
 namespace detail {
 
+// Whether a series of `T` is worth keeping. A series is a list of numbers, which
+// /vars hands to flot.js to plot. A value that describes itself as anything else
+// (a json object, as a distribution has to) draws no plot and would only cost
+// the 174 samples that SeriesBase keeps of it. Specialize to false_type for such
+// a value type and Window<> will not sample a series of it, see
+// WindowBase::expose_impl().
+template <typename T>
+struct HasPlottableSeries : butil::true_type {};
+
 template <typename T, typename Op, typename Enabler = void>
 struct DivideOnAddition {
     static void inplace_divide(T& /*obj*/, const Op&, int /*number*/) {
@@ -73,10 +82,10 @@ struct DivideOnAddition<T, Op, typename butil::enable_if<
 };
 
 template <typename T, size_t N, typename Op>
-struct DivideOnAddition<Vector<T,N>, Op, typename butil::enable_if<
+struct DivideOnAddition<FixedVector<T,N>, Op, typename butil::enable_if<
                                              butil::is_integral<T>::value>::type> {
-    static void inplace_divide(Vector<T, N>& obj, const Op& op, int number) {
-        static ProbablyAddtition<Vector<T, N>, Op> probably_add(op);
+    static void inplace_divide(FixedVector<T, N>& obj, const Op& op, int number) {
+        static ProbablyAddtition<FixedVector<T, N>, Op> probably_add(op);
         if (probably_add) {
             for (size_t i = 0; i < N; ++i) {
                 obj[i] = (T)round(obj[i] / (double)number);
@@ -86,10 +95,10 @@ struct DivideOnAddition<Vector<T,N>, Op, typename butil::enable_if<
 };
 
 template <typename T, size_t N, typename Op>
-struct DivideOnAddition<Vector<T,N>, Op, typename butil::enable_if<
+struct DivideOnAddition<FixedVector<T,N>, Op, typename butil::enable_if<
                                    butil::is_floating_point<T>::value>::type> {
-    static void inplace_divide(Vector<T,N>& obj, const Op& op, int number) {
-        static ProbablyAddtition<Vector<T,N>, Op> probably_add(op);
+    static void inplace_divide(FixedVector<T,N>& obj, const Op& op, int number) {
+        static ProbablyAddtition<FixedVector<T,N>, Op> probably_add(op);
         if (probably_add) {
             obj /= number;
         }
@@ -105,7 +114,7 @@ public:
         , _nminute(0)
         , _nhour(0)
         , _nday(0) {
-        pthread_mutex_init(&_mutex, NULL);
+        pthread_mutex_init(&_mutex, nullptr);
     }
     ~SeriesBase() {
         pthread_mutex_destroy(&_mutex);
@@ -220,8 +229,8 @@ public:
 };
 
 template <typename T, size_t N, typename Op>
-class Series<Vector<T,N>, Op> : public SeriesBase<Vector<T,N>, Op> {
-    typedef SeriesBase<Vector<T,N>, Op> Base;
+class Series<FixedVector<T,N>, Op> : public SeriesBase<FixedVector<T,N>, Op> {
+    typedef SeriesBase<FixedVector<T,N>, Op> Base;
 public:
     explicit Series(const Op& op) : Base(op) {}
     void describe(std::ostream& os, const std::string* vector_names) const;
@@ -230,7 +239,7 @@ public:
 template <typename T, typename Op>
 void Series<T, Op>::describe(std::ostream& os,
                              const std::string* vector_names) const {
-    CHECK(vector_names == NULL);
+    CHECK(vector_names == nullptr);
     pthread_mutex_lock(&this->_mutex);
     const int second_begin = this->_nsecond;
     const int minute_begin = this->_nminute;
@@ -270,7 +279,7 @@ void Series<T, Op>::describe(std::ostream& os,
 }
 
 template <typename T, size_t N, typename Op>
-void Series<Vector<T,N>, Op>::describe(std::ostream& os,
+void Series<FixedVector<T,N>, Op>::describe(std::ostream& os,
                                        const std::string* vector_names) const {
     pthread_mutex_lock(&this->_mutex);
     const int second_begin = this->_nsecond;

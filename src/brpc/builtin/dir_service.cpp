@@ -21,14 +21,59 @@
 #include <fcntl.h>                     // O_RDONLY
 #include "butil/fd_guard.h"
 #include "butil/fd_utility.h"
+#include "butil/strings/string_util.h"
 
 #include "brpc/closure_guard.h"        // ClosureGuard
 #include "brpc/controller.h"           // Controller
+#include "brpc/grpc.h"                 // PercentEncode
 #include "brpc/builtin/common.h"
 #include "brpc/builtin/dir_service.h"
 
 
 namespace brpc {
+
+// Decode URI path components emitted by EncodeDirPath. Keep encoded slashes
+// encoded so a request cannot introduce a new path separator.
+static bool DecodeDirPath(const std::string& encoded_path,
+                          std::string* decoded_path) {
+    decoded_path->clear();
+    decoded_path->reserve(encoded_path.size());
+    for (size_t i = 0; i < encoded_path.size(); ++i) {
+        if (encoded_path[i] != '%') {
+            decoded_path->push_back(encoded_path[i]);
+            continue;
+        }
+        if (i + 2 >= encoded_path.size() ||
+            !IsHexDigit(encoded_path[i + 1]) ||
+            !IsHexDigit(encoded_path[i + 2])) {
+            return false;
+        }
+        const char decoded = static_cast<char>(
+            (HexDigitToInt(encoded_path[i + 1]) << 4) |
+            HexDigitToInt(encoded_path[i + 2]));
+        if (decoded == '\0') {
+            return false;
+        }
+        if (decoded == '/') {
+            decoded_path->append(encoded_path, i, 3);
+        } else {
+            decoded_path->push_back(decoded);
+        }
+        i += 2;
+    }
+    return true;
+}
+
+static std::string EncodeDirPath(const std::string& path) {
+    std::string encoded;
+    PercentEncode(path, &encoded);
+    size_t pos = 0;
+    while ((pos = encoded.find("%2f", pos)) != std::string::npos) {
+        encoded.replace(pos, 3, "/");
+        ++pos;
+    }
+    return encoded;
+}
 
 void DirService::default_method(::google::protobuf::RpcController* cntl_base,
                                 const ::brpc::DirRequest*,
@@ -38,8 +83,13 @@ void DirService::default_method(::google::protobuf::RpcController* cntl_base,
     Controller *cntl = static_cast<Controller*>(cntl_base);
     std::string open_path;
     
-    const std::string& path_str =
+    const std::string& encoded_path =
         cntl->http_request().unresolved_path();
+    std::string path_str;
+    if (!DecodeDirPath(encoded_path, &path_str)) {
+        cntl->SetFailed(EINVAL, "Invalid path");
+        return;
+    }
     if (!path_str.empty()) {
         open_path.reserve(path_str.size() + 2);
         open_path.push_back('/');
@@ -48,7 +98,7 @@ void DirService::default_method(::google::protobuf::RpcController* cntl_base,
         open_path = "/";
     }
     DIR* dir = opendir(open_path.c_str());
-    if (NULL == dir) {
+    if (nullptr == dir) {
         butil::fd_guard fd(open(open_path.c_str(), O_RDONLY));
         if (fd < 0) {
             cntl->SetFailed(errno, "Cannot open `%s'", open_path.c_str());
@@ -81,7 +131,7 @@ void DirService::default_method(::google::protobuf::RpcController* cntl_base,
         cntl->http_response().set_content_type("text/plain");
     } else {
         const bool use_html = UseHTML(cntl->http_request());
-        const butil::EndPoint* const html_addr = (use_html ? Path::LOCAL : NULL);
+        const butil::EndPoint* const html_addr = (use_html ? Path::LOCAL : nullptr);
         cntl->http_response().set_content_type(
             use_html ? "text/html" : "text/plain");
 
@@ -90,10 +140,10 @@ void DirService::default_method(::google::protobuf::RpcController* cntl_base,
         // readdir_r is marked as deprecated since glibc 2.24. 
 #if defined(__GLIBC__) && \
         (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 24))
-        for (struct dirent* p = NULL; (p = readdir(dir)) != NULL; ) {
+        for (struct dirent* p = nullptr; (p = readdir(dir)) != nullptr; ) {
 #else
         struct dirent entbuf;
-        for (struct dirent* p = NULL; readdir_r(dir, &entbuf, &p) == 0 && p; ) {
+        for (struct dirent* p = nullptr; readdir_r(dir, &entbuf, &p) == 0 && p; ) {
 #endif
             files.push_back(p->d_name);
         }
@@ -114,7 +164,7 @@ void DirService::default_method(::google::protobuf::RpcController* cntl_base,
                 str1 = open_path;
                 AppendFileName(&str1, files[i]);
                 str2 = "/dir";
-                str2.append(str1);
+                str2.append(EncodeDirPath(str1));
                 os << Path(str2.c_str(), html_addr, files[i].c_str()) << '\n';
             }
         }

@@ -19,19 +19,13 @@ NEED_GPERFTOOLS=1
 NEED_GTEST=1
 include ../config.mk
 CPPFLAGS+=-DBTHREAD_USE_FAST_PTHREAD_MUTEX -D_GNU_SOURCE -DUSE_SYMBOLIZE -DNO_TCMALLOC -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -D__STDC_CONSTANT_MACROS -DUNIT_TEST -DBVAR_NOT_LINK_DEFAULT_VARIABLES
-CXXFLAGS+=$(CPPFLAGS) -pipe -Wall -W -fPIC -fstrict-aliasing -Wno-invalid-offsetof -Wno-unused-parameter -fno-omit-frame-pointer -fno-access-control -std=c++0x
+CXXFLAGS+=$(CPPFLAGS) -pipe -Wall -W -fPIC -fstrict-aliasing -Wno-invalid-offsetof -Wno-unused-parameter -fno-omit-frame-pointer -fno-access-control
 
 # On Darwin, only gtest library is needed, other libraries have been linked in `brpc.dbg.dylib`
 ifeq ($(SYSTEM),Darwin)
   GTEST_STATIC_LINKINGS := $(filter %libgtest.a %libgtest_main.a,$(STATIC_LINKINGS))
 endif
 
-#required by butil/crc32.cc to boost performance for 10x
-ifeq ($(shell test $(GCC_VERSION) -ge 40400; echo $$?),0)
-  ifeq ($(shell uname -p),i386)  #note: i386 is processor family type, not the 32-bit x86 arch
-    CXXFLAGS+=-msse4 -msse4.2
-  endif
-endif
 ifeq ($(CC),gcc)
   # FIXME(jge): not solved yet
  ifeq ($(shell test $(GCC_VERSION) -ge 70000; echo $$?),0)
@@ -52,6 +46,7 @@ ifeq ($(SYSTEM),Darwin)
 endif
 
 TEST_BUTIL_SOURCES = \
+    arena_unittest.cc \
     at_exit_unittest.cc \
     atomicops_unittest.cc \
     base64_unittest.cc \
@@ -145,14 +140,16 @@ TEST_BUTIL_SOURCES = \
     crc32c_unittest.cc \
     iobuf_unittest.cpp \
     object_pool_unittest.cpp \
+    resource_pool_unittest.cpp \
     recordio_unittest.cpp \
     test_switches.cc \
     scoped_locale.cc \
     popen_unittest.cpp \
     bounded_queue_unittest.cc \
-    butil_unittest_main.cpp \
-    scope_guard_unittest.cpp \
-    optional_unittest.cpp
+	scope_guard_unittest.cpp \
+	optional_unittest.cpp \
+	seqlock_unittest.cpp \
+    butil_unittest_main.cpp
 
 ifeq ($(SYSTEM), Linux)
     TEST_BUTIL_SOURCES += test_file_util_linux.cc \
@@ -180,12 +177,18 @@ TEST_BTHREAD_SOURCES = $(wildcard bthread_*unittest.cpp)
 TEST_BTHREAD_OBJS = $(addsuffix .o, $(basename $(TEST_BTHREAD_SOURCES))) 
 
 TEST_BRPC_SOURCES = $(wildcard brpc_*unittest.cpp)
+# Requires real RDMA hardware; build and run this target explicitly.
+TEST_BRPC_SOURCES := $(filter-out brpc_flatbuffers_rdma_unittest.cpp,$(TEST_BRPC_SOURCES))
+ifneq ($(WITH_FLATBUFFERS),1)
+TEST_BRPC_SOURCES := $(filter-out brpc_flatbuffers_unittest.cpp brpc_flatbuffers_protocol_unittest.cpp,$(TEST_BRPC_SOURCES))
+endif
 TEST_BRPC_OBJS = $(addsuffix .o, $(basename $(TEST_BRPC_SOURCES))) 
 
 TEST_PROTO_SOURCES = $(wildcard *.proto)
 TEST_PROTO_OBJS = $(TEST_PROTO_SOURCES:.proto=.pb.o)
 
 TEST_BINS = test_butil test_bvar $(TEST_BTHREAD_SOURCES:.cpp=) $(TEST_BRPC_SOURCES:.cpp=)
+FLATBUFFERS_TEST_GEN_DIR = ../output/test/flatbuffers-generated
 
 .PHONY:all
 all: $(TEST_BINS)
@@ -193,12 +196,13 @@ all: $(TEST_BINS)
 .PHONY:clean
 clean:clean_bins
 	@echo "> Cleaning"
-	rm -rf $(TEST_BUTIL_OBJS) $(TEST_BVAR_OBJS) $(TEST_BTHREAD_OBJS) $(TEST_BRPC_OBJS) $(TEST_PROTO_OBJS) $(TEST_PROTO_SOURCES:.proto=.pb.h) $(TEST_PROTO_SOURCES:.proto=.pb.cc)
+	rm -rf $(TEST_BUTIL_OBJS) $(TEST_BVAR_OBJS) $(TEST_BTHREAD_OBJS) $(TEST_BRPC_OBJS) $(TEST_PROTO_OBJS) $(TEST_PROTO_SOURCES:.proto=.pb.h) $(TEST_PROTO_SOURCES:.proto=.pb.cc) flatbuffers_message_generated.h $(FLATBUFFERS_TEST_GEN_DIR)
+	rm -f brpc_flatbuffers_rdma_unittest.o
 	$(MAKE) -C.. clean_debug
 
 .PHONY:clean_bins
 clean_bins:
-	rm -rf $(TEST_BINS)
+	rm -rf $(TEST_BINS) brpc_flatbuffers_rdma_unittest
 
 libbrpc.dbg.$(SOEXT):FORCE
 	$(MAKE) -C.. test/libbrpc.dbg.$(SOEXT)
@@ -234,6 +238,53 @@ else ifeq ($(SYSTEM),Darwin)
 	$(CXX) -o $@ $(LIBPATHS) $(SOPATHS) $^ $(GTEST_STATIC_LINKINGS) $(UT_DYNAMIC_LINKINGS)
 endif
 
+ifeq ($(WITH_FLATBUFFERS),1)
+FLATBUFFERS_TEST_HEADER = $(FLATBUFFERS_TEST_GEN_DIR)/flatbuffers_message_generated.h
+FLATBUFFERS_TEST_HDRPATHS = -I$(FLATBUFFERS_TEST_GEN_DIR) $(HDRPATHS)
+FLATBUFFERS_TEST_TARGETS = brpc_flatbuffers_unittest brpc_flatbuffers_protocol_unittest
+ifeq ($(WITH_RDMA),1)
+FLATBUFFERS_TEST_TARGETS += brpc_flatbuffers_rdma_unittest
+endif
+
+$(FLATBUFFERS_TEST_HEADER): flatbuffers_message.fbs ../config.mk $(FLATC)
+	@mkdir -p $(FLATBUFFERS_TEST_GEN_DIR)
+	$(FLATC) --cpp -o $(FLATBUFFERS_TEST_GEN_DIR) $<
+
+$(FLATBUFFERS_TEST_TARGETS:=.o):%.o:%.cpp $(FLATBUFFERS_TEST_HEADER) | libbrpc.dbg.$(SOEXT)
+	@echo "> Compiling $@"
+	$(CXX) -c $(FLATBUFFERS_TEST_HDRPATHS) $(CXXFLAGS) $< -o $@
+
+brpc_flatbuffers_protocol_unittest.o: ../src/brpc/policy/flatbuffers_rpc_meta.fbs ../config.mk $(FLATC)
+
+$(FLATBUFFERS_TEST_TARGETS): %: %.o | libbrpc.dbg.$(SOEXT)
+	@echo "> Linking $@"
+ifeq ($(SYSTEM),Linux)
+	$(CXX) -o $@ $(LIBPATHS) $(SOPATHS) -Xlinker "-(" $^ -Xlinker "-)" $(STATIC_LINKINGS) $(UT_DYNAMIC_LINKINGS)
+else ifeq ($(SYSTEM),Darwin)
+	$(CXX) -o $@ $(LIBPATHS) $(SOPATHS) $^ $(GTEST_STATIC_LINKINGS) $(UT_DYNAMIC_LINKINGS)
+endif
+endif
+
+ifneq ($(WITH_FLATBUFFERS)$(WITH_RDMA),11)
+.PHONY: brpc_flatbuffers_rdma_unittest
+brpc_flatbuffers_rdma_unittest:
+	$(error Configure with --with-flatbuffers --with-rdma to build this test)
+endif
+
+# The pre-main test includes both implementations and needs a static archive to
+# avoid loading duplicate flags from the shared test library.
+../libbrpc.a:FORCE
+	$(MAKE) -C.. libbrpc.a
+
+brpc_collector_premain_unittest.o:../src/bvar/collector.cpp ../src/brpc/rpc_dump.cpp
+
+brpc_collector_premain_unittest:brpc_collector_premain_unittest.o ../libbrpc.a
+ifeq ($(SYSTEM),Linux)
+	$(CXX) -o $@ $(LIBPATHS) $(SOPATHS) -Xlinker "-(" $^ $(STATIC_LINKINGS) -Xlinker "-)" $(DYNAMIC_LINKINGS)
+else ifeq ($(SYSTEM),Darwin)
+	$(CXX) -o $@ $(LIBPATHS) $(SOPATHS) $^ $(STATIC_LINKINGS) $(DYNAMIC_LINKINGS)
+endif
+
 brpc_%_unittest:$(TEST_PROTO_OBJS) brpc_%_unittest.o | libbrpc.dbg.$(SOEXT)
 	@echo "> Linking $@"
 ifeq ($(SYSTEM),Linux)
@@ -258,7 +309,7 @@ brpc_h2_unsent_message_unittest.o:brpc_h2_unsent_message_unittest.cpp | libbrpc.
 	@echo "> Compiling $@"
 	$(CXX) -c $(HDRPATHS) $(CXXFLAGS) $< -o $@
 
+
 %.o:%.cc | libbrpc.dbg.$(SOEXT)
 	@echo "> Compiling $@"
 	$(CXX) -c $(HDRPATHS) $(CXXFLAGS) $< -o $@
-

@@ -110,7 +110,7 @@ typedef struct bthread_attr_t {
     void operator=(unsigned stacktype_and_flags) {
         stack_type = (stacktype_and_flags & 7);
         flags = (stacktype_and_flags & ~(unsigned)7u);
-        keytable_pool = NULL;
+        keytable_pool = nullptr;
         tag = BTHREAD_TAG_INVALID;
     }
     bthread_attr_t operator|(unsigned other_flags) const {
@@ -131,29 +131,32 @@ void bthread_attr_set_name(bthread_attr_t* attr, const char* name);
 // obvious drawback is that you need more worker pthreads when you have a lot
 // of such bthreads.
 static const bthread_attr_t BTHREAD_ATTR_PTHREAD =
-{ BTHREAD_STACKTYPE_PTHREAD, 0, NULL, BTHREAD_TAG_INVALID, {0} };
+{ BTHREAD_STACKTYPE_PTHREAD, 0, nullptr, BTHREAD_TAG_INVALID, {0} };
 
 // bthreads created with following attributes will have different size of
 // stacks. Default is BTHREAD_ATTR_NORMAL.
-static const bthread_attr_t BTHREAD_ATTR_SMALL = {BTHREAD_STACKTYPE_SMALL, 0, NULL,
+static const bthread_attr_t BTHREAD_ATTR_SMALL = {BTHREAD_STACKTYPE_SMALL, 0, nullptr,
                                                   BTHREAD_TAG_INVALID, {0}};
-static const bthread_attr_t BTHREAD_ATTR_NORMAL = {BTHREAD_STACKTYPE_NORMAL, 0, NULL,
+static const bthread_attr_t BTHREAD_ATTR_NORMAL = {BTHREAD_STACKTYPE_NORMAL, 0, nullptr,
                                                    BTHREAD_TAG_INVALID, {0}};
-static const bthread_attr_t BTHREAD_ATTR_LARGE = {BTHREAD_STACKTYPE_LARGE, 0, NULL,
+static const bthread_attr_t BTHREAD_ATTR_LARGE = {BTHREAD_STACKTYPE_LARGE, 0, nullptr,
                                                   BTHREAD_TAG_INVALID, {0}};
 
 // bthreads created with this attribute will print log when it's started,
 // context-switched, finished.
 static const bthread_attr_t BTHREAD_ATTR_DEBUG = {
-    BTHREAD_STACKTYPE_NORMAL, BTHREAD_LOG_START_AND_FINISH | BTHREAD_LOG_CONTEXT_SWITCH, NULL,
-    BTHREAD_TAG_INVALID, {0}};
+    BTHREAD_STACKTYPE_NORMAL, BTHREAD_LOG_START_AND_FINISH | BTHREAD_LOG_CONTEXT_SWITCH,
+    nullptr, BTHREAD_TAG_INVALID, {0}};
 
 static const size_t BTHREAD_EPOLL_THREAD_NUM = 1;
 static const bthread_t BTHREAD_ATOMIC_INIT = 0;
 
-// Min/Max number of work pthreads.
-static const int BTHREAD_MIN_CONCURRENCY = 3 + BTHREAD_EPOLL_THREAD_NUM;
+// Min/Max number of worker pthreads available to normal bthreads.
+// Internal epoll workers are reserved separately.
+static const int BTHREAD_MIN_CONCURRENCY = 4;
 static const int BTHREAD_MAX_CONCURRENCY = 1024;
+// Independent per-tag limit for extra workers reserved for blocking loops.
+static const int BTHREAD_MAX_RESERVED_CONCURRENCY = 512;
 // Min/max number of ParkingLot.
 static const int BTHREAD_MIN_PARKINGLOT = 4;
 static const int BTHREAD_MAX_PARKINGLOT = 1024;
@@ -182,7 +185,7 @@ struct mutex_owner_t {
 typedef struct bthread_mutex_t {
 #if defined(__cplusplus)
     bthread_mutex_t()
-        : butex(NULL), csite{}
+        : butex(nullptr), csite{}
         , enable_csite(false)
         , owner{false, 0} {}
 
@@ -203,7 +206,7 @@ typedef struct {
 
 typedef struct bthread_cond_t {
 #if defined(__cplusplus)
-    bthread_cond_t() : m(NULL), seq(NULL) {}
+    bthread_cond_t() : m(nullptr), seq(nullptr) {}
     DISALLOW_COPY_AND_ASSIGN(bthread_cond_t);
 #endif
     bthread_mutex_t* m;
@@ -215,7 +218,7 @@ typedef struct {
 
 typedef struct bthread_sem_t {
 #if defined(__cplusplus)
-    bthread_sem_t() : butex(NULL), enable_csite(true) {}
+    bthread_sem_t() : butex(nullptr), enable_csite(true) {}
     DISALLOW_COPY_AND_ASSIGN(bthread_sem_t);
 #endif
     unsigned* butex;
@@ -225,7 +228,7 @@ typedef struct bthread_sem_t {
 typedef struct bthread_rwlock_t {
 #if defined(__cplusplus)
     bthread_rwlock_t()
-        : writer_wait_count(0), lock_word(NULL) {}
+        : writer_wait_count(0), lock_word(nullptr) {}
     DISALLOW_COPY_AND_ASSIGN(bthread_rwlock_t);
 #endif
     // Number of writers currently in flight (used as a butex):
@@ -247,15 +250,18 @@ typedef struct bthread_rwlock_t {
     unsigned* lock_word;
 } bthread_rwlock_t;
 
+// Kept for ABI compatibility with bthread_rwlock_init(). Pass nullptr
+// for the default. See TODO on bthread_rwlockattr_* in bthread.h.
 typedef struct {
 } bthread_rwlockattr_t;
 
-typedef struct {
-    unsigned int count;
-} bthread_barrier_t;
-
-typedef struct {
-} bthread_barrierattr_t;
+// TODO: Implement bthread barrier.
+// typedef struct {
+//     unsigned int count;
+// } bthread_barrier_t;
+//
+// typedef struct {
+// } bthread_barrierattr_t;
 
 #if defined(__cplusplus)
 class bthread_once_t;

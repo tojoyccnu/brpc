@@ -17,6 +17,7 @@
 
 #include <algorithm>                         // std::sort
 #include <memory>                            // std::unique_ptr
+#include <thread>
 #include <gflags/gflags.h>
 #include "butil/atomicops.h"
 #include <gtest/gtest.h>
@@ -26,12 +27,14 @@
 #include "butil/scoped_lock.h"
 #include "butil/logging.h"
 #include "bthread/bthread.h"
+#include "bthread/countdown_event.h"
 #include "bthread/unstable.h"
 using namespace bthread;
 namespace bthread {
 DECLARE_uint32(key_table_list_size);
 DECLARE_uint32(borrow_from_globle_size);
 class KeyTable;
+class KeyTableList;
 // defined in bthread/key.cpp
 extern void return_keytable(bthread_keytable_pool_t*, KeyTable*);
 extern KeyTable* borrow_keytable(bthread_keytable_pool_t*);
@@ -97,9 +100,9 @@ static void worker1_impl(Counters* cs) {
     for (size_t i = 0; i < arraysize(k); ++i) {
         ws[i] = new CountersWrapper(cs, k[i]);
     }
-    // Get just-created tls should return NULL.
+    // Get just-created tls should return nullptr.
     for (size_t i = 0; i < arraysize(k); ++i) {
-        ASSERT_EQ(NULL, bthread_getspecific(k[i]));
+        ASSERT_EQ(nullptr, bthread_getspecific(k[i]));
     }
     for (size_t i = 0; i < arraysize(k); ++i) {
         cs->ncreate.fetch_add(1, butil::memory_order_relaxed);
@@ -118,7 +121,7 @@ static void worker1_impl(Counters* cs) {
 
 static void* worker1(void* arg) {
     worker1_impl(static_cast<Counters*>(arg));
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, creating_key_in_parallel) {
@@ -126,16 +129,16 @@ TEST(KeyTest, creating_key_in_parallel) {
     pthread_t th[8];
     bthread_t bth[8];
     for (size_t i = 0; i < arraysize(th); ++i) {
-        ASSERT_EQ(0, pthread_create(&th[i], NULL, worker1, &args));
+        ASSERT_EQ(0, pthread_create(&th[i], nullptr, worker1, &args));
     }
     for (size_t i = 0; i < arraysize(bth); ++i) {
-        ASSERT_EQ(0, bthread_start_background(&bth[i], NULL, worker1, &args));
+        ASSERT_EQ(0, bthread_start_background(&bth[i], nullptr, worker1, &args));
     }
     for (size_t i = 0; i < arraysize(th); ++i) {
-        ASSERT_EQ(0, pthread_join(th[i], NULL));
+        ASSERT_EQ(0, pthread_join(th[i], nullptr));
     }
     for (size_t i = 0; i < arraysize(bth); ++i) {
-        ASSERT_EQ(0, bthread_join(bth[i], NULL));
+        ASSERT_EQ(0, bthread_join(bth[i], nullptr));
     }
     ASSERT_EQ(arraysize(th) + arraysize(bth),
               args.nenterthread.load(butil::memory_order_relaxed));
@@ -158,13 +161,13 @@ void dtor2(void* arg) {
 
 // NOTE: returns void to use ASSERT
 static void worker2_impl(bthread_key_t k) {
-    ASSERT_EQ(NULL, bthread_getspecific(k));
+    ASSERT_EQ(nullptr, bthread_getspecific(k));
     ASSERT_EQ(0, bthread_setspecific(k, (void*)seq.fetch_add(1)));
 }
 
 static void* worker2(void* arg) {
     worker2_impl(*static_cast<bthread_key_t*>(arg));
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, use_one_key_in_different_threads) {
@@ -174,17 +177,17 @@ TEST(KeyTest, use_one_key_in_different_threads) {
 
     pthread_t th[16];
     for (size_t i = 0; i < arraysize(th); ++i) {
-        ASSERT_EQ(0, pthread_create(&th[i], NULL, worker2, &k));
+        ASSERT_EQ(0, pthread_create(&th[i], nullptr, worker2, &k));
     }
     bthread_t bth[1];
     for (size_t i = 0; i < arraysize(bth); ++i) {
-        ASSERT_EQ(0, bthread_start_urgent(&bth[i], NULL, worker2, &k));
+        ASSERT_EQ(0, bthread_start_urgent(&bth[i], nullptr, worker2, &k));
     }
     for (size_t i = 0; i < arraysize(th); ++i) {
-        ASSERT_EQ(0, pthread_join(th[i], NULL));
+        ASSERT_EQ(0, pthread_join(th[i], nullptr));
     }
     for (size_t i = 0; i < arraysize(bth); ++i) {
-        ASSERT_EQ(0, bthread_join(bth[i], NULL));
+        ASSERT_EQ(0, bthread_join(bth[i], nullptr));
     }
     ASSERT_EQ(arraysize(th) + arraysize(bth), seqs.size());
     std::sort(seqs.begin(), seqs.end());
@@ -202,9 +205,9 @@ struct Keys {
 void* const DUMMY_PTR = (void*)1;
 
 void use_invalid_keys_impl(const Keys* keys) {
-    ASSERT_EQ(NULL, bthread_getspecific(keys->invalid_key));
-    // valid key returns NULL as well.
-    ASSERT_EQ(NULL, bthread_getspecific(keys->valid_key));
+    ASSERT_EQ(nullptr, bthread_getspecific(keys->invalid_key));
+    // valid key returns nullptr as well.
+    ASSERT_EQ(nullptr, bthread_getspecific(keys->valid_key));
 
     // both pthread_setspecific(of nptl) and bthread_setspecific should find
     // the key is invalid.
@@ -212,42 +215,116 @@ void use_invalid_keys_impl(const Keys* keys) {
     ASSERT_EQ(0, bthread_setspecific(keys->valid_key, DUMMY_PTR));
 
     // Print error again.
-    ASSERT_EQ(NULL, bthread_getspecific(keys->invalid_key));
+    ASSERT_EQ(nullptr, bthread_getspecific(keys->invalid_key));
     ASSERT_EQ(DUMMY_PTR, bthread_getspecific(keys->valid_key));
 }
 
 void* use_invalid_keys(void* args) {
     use_invalid_keys_impl(static_cast<const Keys*>(args));
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, use_invalid_keys) {
     Keys keys;
-    ASSERT_EQ(0, bthread_key_create(&keys.valid_key, NULL));
+    ASSERT_EQ(0, bthread_key_create(&keys.valid_key, nullptr));
     // intended to be a created but invalid key.
     keys.invalid_key.index = keys.valid_key.index;
     keys.invalid_key.version = 123;
 
     pthread_t th;
     bthread_t bth;
-    ASSERT_EQ(0, pthread_create(&th, NULL, use_invalid_keys, &keys));
-    ASSERT_EQ(0, bthread_start_urgent(&bth, NULL, use_invalid_keys, &keys));
-    ASSERT_EQ(0, pthread_join(th, NULL));
-    ASSERT_EQ(0, bthread_join(bth, NULL));
+    ASSERT_EQ(0, pthread_create(&th, nullptr, use_invalid_keys, &keys));
+    ASSERT_EQ(0, bthread_start_urgent(&bth, nullptr, use_invalid_keys, &keys));
+    ASSERT_EQ(0, pthread_join(th, nullptr));
+    ASSERT_EQ(0, bthread_join(bth, nullptr));
     ASSERT_EQ(0, bthread_key_delete(keys.valid_key));
 }
 
 TEST(KeyTest, reuse_key) {
     bthread_key_t key;
-    ASSERT_EQ(0, bthread_key_create(&key, NULL));
-    ASSERT_EQ(NULL, bthread_getspecific(key));
+    ASSERT_EQ(0, bthread_key_create(&key, nullptr));
+    ASSERT_EQ(nullptr, bthread_getspecific(key));
     ASSERT_EQ(0, bthread_setspecific(key, (void*)1));
     ASSERT_EQ(0, bthread_key_delete(key)); // delete key before clearing TLS.
     bthread_key_t key2;
-    ASSERT_EQ(0, bthread_key_create(&key2, NULL));
+    ASSERT_EQ(0, bthread_key_create(&key2, nullptr));
     ASSERT_EQ(key.index, key2.index);
-    // The slot is not NULL, the impl must check version and return NULL.
-    ASSERT_EQ(NULL, bthread_getspecific(key2));
+    // The slot is not nullptr, the impl must check version and return nullptr.
+    ASSERT_EQ(nullptr, bthread_getspecific(key2));
+}
+
+static void check_metadata_dtor(void* data, const void* arg) {
+    EXPECT_EQ(data, arg);
+}
+
+static void unexpected_metadata_dtor(void*, const void*) {
+    ADD_FAILURE() << "A reused key must not destroy an old key's data";
+}
+
+TEST(KeyTest, reuse_key_during_thread_exit) {
+    for (int round = 0; round < 100; ++round) {
+        int old_data = 0;
+        int new_data = 0;
+        bthread_key_t key;
+        ASSERT_EQ(0, bthread_key_create2(&key, check_metadata_dtor, &old_data));
+        butil::atomic<bool> ready(false);
+        butil::atomic<bool> finish(false);
+        std::thread worker([&] {
+            EXPECT_EQ(0, bthread_setspecific(key, &old_data));
+            ready.store(true, butil::memory_order_release);
+            while (!finish.load(butil::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        });
+        while (!ready.load(butil::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        finish.store(true, butil::memory_order_release);
+        EXPECT_EQ(0, bthread_key_delete(key));
+        for (int i = 0; i < 100; ++i) {
+            bthread_key_t reused_key;
+            int rc = bthread_key_create2(
+                &reused_key, unexpected_metadata_dtor, &new_data);
+            EXPECT_EQ(0, rc);
+            if (rc != 0) {
+                break;
+            }
+            EXPECT_EQ(key.index, reused_key.index);
+            EXPECT_EQ(0, bthread_key_delete(reused_key));
+        }
+        worker.join();
+    }
+}
+
+struct RecreateKeyData {
+    bthread_key_t key;
+    int calls;
+};
+
+static void recreated_key_dtor(void* data, const void* arg) {
+    auto* context = static_cast<RecreateKeyData*>(data);
+    EXPECT_EQ(data, arg);
+    ++context->calls;
+}
+
+static void recreate_key_dtor(void* data, const void* arg) {
+    auto* context = static_cast<RecreateKeyData*>(data);
+    EXPECT_EQ(data, arg);
+    ++context->calls;
+    ASSERT_EQ(0, bthread_key_delete(context->key));
+    ASSERT_EQ(0, bthread_key_create2(&context->key, recreated_key_dtor, data));
+    ASSERT_EQ(0, bthread_setspecific(context->key, data));
+}
+
+TEST(KeyTest, recreate_key_in_destructor) {
+    RecreateKeyData data = {};
+    ASSERT_EQ(0, bthread_key_create2(&data.key, recreate_key_dtor, &data));
+    std::thread worker([&] {
+        EXPECT_EQ(0, bthread_setspecific(data.key, &data));
+    });
+    worker.join();
+    EXPECT_EQ(2, data.calls);
+    EXPECT_EQ(0, bthread_key_delete(data.key));
 }
 
 // NOTE: sid is short for 'set in dtor'.
@@ -259,8 +336,8 @@ struct SidData {
 
 static void sid_dtor(void* tls){
     SidData* data = (SidData*)tls;
-    // Should already be set NULL.
-    ASSERT_EQ(NULL, bthread_getspecific(data->key));
+    // Should already be set nullptr.
+    ASSERT_EQ(nullptr, bthread_getspecific(data->key));
     if (++data->seq < data->end_seq){
         ASSERT_EQ(0, bthread_setspecific(data->key, data));
     }
@@ -272,7 +349,7 @@ static void sid_thread_impl(SidData* data) {
 
 static void* sid_thread(void* args) {
     sid_thread_impl((SidData*)args);
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, set_in_dtor) {
@@ -286,14 +363,14 @@ TEST(KeyTest, set_in_dtor) {
     pthread_t pth;
     bthread_t bth;
     bthread_t bth2;
-    ASSERT_EQ(0, pthread_create(&pth, NULL, sid_thread, &pth_data));
-    ASSERT_EQ(0, bthread_start_urgent(&bth, NULL, sid_thread, &bth_data));
+    ASSERT_EQ(0, pthread_create(&pth, nullptr, sid_thread, &pth_data));
+    ASSERT_EQ(0, bthread_start_urgent(&bth, nullptr, sid_thread, &bth_data));
     ASSERT_EQ(0, bthread_start_urgent(&bth2, &BTHREAD_ATTR_PTHREAD,
                                       sid_thread, &bth2_data));
 
-    ASSERT_EQ(0, pthread_join(pth, NULL));
-    ASSERT_EQ(0, bthread_join(bth, NULL));
-    ASSERT_EQ(0, bthread_join(bth2, NULL));
+    ASSERT_EQ(0, pthread_join(pth, nullptr));
+    ASSERT_EQ(0, bthread_join(bth, nullptr));
+    ASSERT_EQ(0, bthread_join(bth2, nullptr));
         
     ASSERT_EQ(0, bthread_key_delete(key));
 
@@ -321,15 +398,15 @@ struct SBATLS {
 void* set_before_anybth(void* args);
 
 void set_before_anybth_impl(SBAData* data) {
-    ASSERT_EQ(NULL, bthread_getspecific(data->key));
+    ASSERT_EQ(nullptr, bthread_getspecific(data->key));
     SBATLS *tls = new SBATLS;
     tls->ndestroy = &data->ndestroy;
     ASSERT_EQ(0, bthread_setspecific(data->key, tls));
     ASSERT_EQ(tls, bthread_getspecific(data->key));
     if (data->level++ == 0) {
         bthread_t bth;
-        ASSERT_EQ(0, bthread_start_urgent(&bth, NULL, set_before_anybth, data));
-        ASSERT_EQ(0, bthread_join(bth, NULL));
+        ASSERT_EQ(0, bthread_start_urgent(&bth, nullptr, set_before_anybth, data));
+        ASSERT_EQ(0, bthread_join(bth, nullptr));
         ASSERT_EQ(1, data->ndestroy);
     } else {
         bthread_usleep(1000);
@@ -339,7 +416,7 @@ void set_before_anybth_impl(SBAData* data) {
 
 void* set_before_anybth(void* args) {
     set_before_anybth_impl((SBAData*)args);
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, set_tls_before_creating_any_bthread) {
@@ -350,8 +427,8 @@ TEST(KeyTest, set_tls_before_creating_any_bthread) {
     data.key = key;
     data.level = 0;
     data.ndestroy = 0;
-    ASSERT_EQ(0, pthread_create(&th, NULL, set_before_anybth, &data));
-    ASSERT_EQ(0, pthread_join(th, NULL));
+    ASSERT_EQ(0, pthread_create(&th, nullptr, set_before_anybth, &data));
+    ASSERT_EQ(0, pthread_join(th, nullptr));
     ASSERT_EQ(0, bthread_key_delete(key));
     ASSERT_EQ(2, data.level);
     ASSERT_EQ(2, data.ndestroy);
@@ -367,7 +444,7 @@ struct PoolData {
 bool use_same_keytable = false;
 
 static void pool_thread_impl(PoolData* data) {
-    if (NULL == bthread_getspecific(data->key)) {
+    if (nullptr == bthread_getspecific(data->key)) {
         ASSERT_EQ(0, bthread_setspecific(data->key, data));
     } else {
         use_same_keytable = true;
@@ -376,13 +453,13 @@ static void pool_thread_impl(PoolData* data) {
 
 static void* pool_thread(void* args) {
     pool_thread_impl((PoolData*)args);
-    return NULL;
+    return nullptr;
 }
 
 static void pool_dtor(void* tls){
     PoolData* data = (PoolData*)tls;
-    // Should already be set NULL.
-    ASSERT_EQ(NULL, bthread_getspecific(data->key));
+    // Should already be set nullptr.
+    ASSERT_EQ(nullptr, bthread_getspecific(data->key));
     if (++data->seq < data->end_seq){
         ASSERT_EQ(0, bthread_setspecific(data->key, data));
     }
@@ -403,16 +480,16 @@ TEST(KeyTest, using_pool) {
     bthread_attr_t attr2 = attr;
     attr2.stack_type = BTHREAD_STACKTYPE_PTHREAD;
 
-    PoolData bth_data = { key, NULL, 0, 3 };
+    PoolData bth_data = { key, nullptr, 0, 3 };
     bthread_t bth;
     ASSERT_EQ(0, bthread_start_urgent(&bth, &attr, pool_thread, &bth_data));
-    ASSERT_EQ(0, bthread_join(bth, NULL));
+    ASSERT_EQ(0, bthread_join(bth, nullptr));
     ASSERT_EQ(0, bth_data.seq);
 
-    PoolData bth2_data = { key, NULL, 0, 3 };
+    PoolData bth2_data = { key, nullptr, 0, 3 };
     bthread_t bth2;
     ASSERT_EQ(0, bthread_start_urgent(&bth2, &attr2, pool_thread, &bth2_data));
-    ASSERT_EQ(0, bthread_join(bth2, NULL));
+    ASSERT_EQ(0, bthread_join(bth2, nullptr));
     ASSERT_EQ(0, bth2_data.seq);
         
     ASSERT_EQ(0, bthread_keytable_pool_destroy(&pool));
@@ -427,6 +504,56 @@ TEST(KeyTest, using_pool) {
     ASSERT_EQ(0, bthread_key_delete(key));
 }
 
+struct PoolDestructorLockCheck {
+    bthread_keytable_pool_t* pool;
+    butil::ThreadLocal<KeyTableList>* lists;
+    int pool_lock_result;
+    int list_lock_result;
+    int calls;
+};
+
+static void check_pool_destructor_locks(void* arg) {
+    PoolDestructorLockCheck* check = static_cast<PoolDestructorLockCheck*>(arg);
+    ++check->calls;
+    // A successful try-lock proves that the TLS destructor is not running
+    // under either cache-management lock.
+    check->pool_lock_result = pthread_rwlock_trywrlock(&check->pool->rwlock);
+    if (check->pool_lock_result == 0) {
+        pthread_rwlock_unlock(&check->pool->rwlock);
+    }
+    check->list_lock_result = pthread_mutex_trylock(&check->lists->_mutex);
+    if (check->list_lock_result == 0) {
+        pthread_mutex_unlock(&check->lists->_mutex);
+    }
+}
+
+static void* create_pool_destructor_lock_check(const void* arg) {
+    return const_cast<void*>(arg);
+}
+
+TEST(KeyTest, pooled_destructor_runs_outside_cache_locks) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    bthread::FLAGS_borrow_from_globle_size = 1;
+    bthread_keytable_pool_t pool;
+    ASSERT_EQ(0, bthread_keytable_pool_init(&pool));
+    PoolDestructorLockCheck check = {
+        &pool, static_cast<butil::ThreadLocal<KeyTableList>*>(pool.list), -1, -1, 0
+    };
+    bthread_key_t key;
+    ASSERT_EQ(0, bthread_key_create(&key, check_pool_destructor_locks));
+    bthread_keytable_pool_reserve(&pool, 1, key,
+                                  create_pool_destructor_lock_check, &check);
+    KeyTable* kt = borrow_keytable(&pool);
+    ASSERT_NE(nullptr, kt);
+    return_keytable(&pool, kt);
+    ASSERT_EQ(0, bthread_keytable_pool_destroy(&pool));
+    EXPECT_EQ(1, check.calls);
+    EXPECT_EQ(0, check.pool_lock_result);
+    EXPECT_EQ(0, check.list_lock_result);
+    EXPECT_EQ(0, bthread_key_delete(key));
+    EXPECT_EQ(0, pthread_rwlock_destroy(&pool.rwlock));
+}
+
 bthread_keytable_pool_t test_pool;
 struct PoolData2 {
     bthread_key_t key;
@@ -438,7 +565,7 @@ static void pool_dtor2(void* tls) {
 }
 
 static void usleep_thread_impl(PoolData2* data) {
-    if (NULL == bthread_getspecific(data->key)) {
+    if (nullptr == bthread_getspecific(data->key)) {
         PoolData2* data_new = new PoolData2();
         ASSERT_EQ(0, bthread_setspecific(data->key, data_new));
     }
@@ -450,7 +577,7 @@ static void usleep_thread_impl(PoolData2* data) {
 static void* usleep_thread(void* args) {
     std::unique_ptr<PoolData2> data((PoolData2*)args);
     usleep_thread_impl(data.get());
-    return NULL;
+    return nullptr;
 }
 
 static void launch_many_bthreads(PoolData2* data) {
@@ -466,14 +593,14 @@ static void launch_many_bthreads(PoolData2* data) {
 
     usleep(3 * 1000 * 1000L);
     for (size_t i = 0; i < tids.size(); ++i) {
-        bthread_join(tids[i], NULL);
+        bthread_join(tids[i], nullptr);
     }
 }
 
 static void* run_launch_many_bthreads(void* args) {
     PoolData2* data = (PoolData2*)args;
     launch_many_bthreads(data);
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, frequently_borrow_keytable_when_using_pool) {
@@ -488,7 +615,7 @@ TEST(KeyTest, frequently_borrow_keytable_when_using_pool) {
 
     bthread_t bth;
     ASSERT_EQ(0, bthread_start_urgent(&bth, &data.attr, run_launch_many_bthreads, &data));
-    ASSERT_EQ(0, bthread_join(bth, NULL));
+    ASSERT_EQ(0, bthread_join(bth, nullptr));
     std::cout << "Free keytable size is "
               << bthread_keytable_pool_size(&test_pool)
               << " use keytable size is 25000" << std::endl;
@@ -516,7 +643,7 @@ static void return_thread_impl() {
 
 static void* return_thread(void*) {
     return_thread_impl();
-    return NULL;
+    return nullptr;
 }
 
 static void borrow_thread_impl() {
@@ -529,7 +656,7 @@ static void borrow_thread_impl() {
 
 static void* borrow_thread(void*) {
     borrow_thread_impl();
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, borrow_and_return_keytable_when_using_pool) {
@@ -544,18 +671,18 @@ TEST(KeyTest, borrow_and_return_keytable_when_using_pool) {
     bthread_t return_bth[8];
     for (size_t i = 0; i < arraysize(borrow_bth); ++i) {
         ASSERT_EQ(0, bthread_start_background(&borrow_bth[i], &attr,
-                                              borrow_thread, NULL));
+                                              borrow_thread, nullptr));
     }
     for (size_t i = 0; i < arraysize(return_bth); ++i) {
         ASSERT_EQ(0, bthread_start_background(&return_bth[i], &attr,
-                                              return_thread, NULL));
+                                              return_thread, nullptr));
     }
 
     for (size_t i = 0; i < arraysize(borrow_bth); ++i) {
-        ASSERT_EQ(0, bthread_join(borrow_bth[i], NULL));
+        ASSERT_EQ(0, bthread_join(borrow_bth[i], nullptr));
     }
     for (size_t i = 0; i < arraysize(return_bth); ++i) {
-        ASSERT_EQ(0, bthread_join(return_bth[i], NULL));
+        ASSERT_EQ(0, bthread_join(return_bth[i], nullptr));
     }
 
     for (size_t i = 0; i < table_list.size(); i++) {
@@ -564,6 +691,80 @@ TEST(KeyTest, borrow_and_return_keytable_when_using_pool) {
     table_list.clear();
 
     ASSERT_EQ(0, bthread_keytable_pool_destroy(&test_pool));
+}
+
+struct ConcurrentPoolData {
+    bthread_keytable_pool_t pool;
+    CountdownEvent ready;
+    CountdownEvent start;
+    CountdownEvent destroyed;
+    Counters counters;
+
+    explicit ConcurrentPoolData(int nworkers) : ready(nworkers) {}
+};
+
+static void* create_concurrent_pool_data(const void* arg) {
+    Counters* counters = const_cast<Counters*>(static_cast<const Counters*>(arg));
+    counters->ncreate.fetch_add(1, butil::memory_order_relaxed);
+    return counters;
+}
+
+static void destroy_concurrent_pool_data(void* arg) {
+    static_cast<Counters*>(arg)->ndestroy.fetch_add(1, butil::memory_order_relaxed);
+}
+
+static void* borrow_and_return_during_pool_destruction(void* arg) {
+    ConcurrentPoolData* data = static_cast<ConcurrentPoolData*>(arg);
+    // Keep a borrowed table across destruction as well as racing new borrows
+    // with destruction. The pool and key remain valid until all workers exit.
+    KeyTable* held = borrow_keytable(&data->pool);
+    EXPECT_NE(nullptr, held);
+    data->ready.signal();
+    data->start.wait();
+    for (int i = 0; i < 4096; ++i) {
+        KeyTable* kt = borrow_keytable(&data->pool);
+        return_keytable(&data->pool, kt);
+    }
+    data->destroyed.wait();
+    return_keytable(&data->pool, held);
+    return nullptr;
+}
+
+TEST(KeyTest, borrow_and_return_keytable_during_pool_destruction) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    bthread::FLAGS_borrow_from_globle_size = 20;
+    const size_t NWORKERS = 8;
+    const size_t NTABLES = NWORKERS * bthread::FLAGS_borrow_from_globle_size;
+    ConcurrentPoolData data(NWORKERS);
+    ASSERT_EQ(0, bthread_keytable_pool_init(&data.pool));
+    bthread_key_t key;
+    ASSERT_EQ(0, bthread_key_create(&key, destroy_concurrent_pool_data));
+    bthread_keytable_pool_reserve(&data.pool, NTABLES, key,
+                                 create_concurrent_pool_data, &data.counters);
+    ASSERT_EQ(NTABLES, data.counters.ncreate.load(butil::memory_order_relaxed));
+
+    pthread_t workers[NWORKERS];
+    size_t nstarted = 0;
+    for (; nstarted < NWORKERS; ++nstarted) {
+        int rc = pthread_create(&workers[nstarted], nullptr,
+                               borrow_and_return_during_pool_destruction, &data);
+        EXPECT_EQ(0, rc);
+        if (rc != 0) {
+            data.ready.signal(NWORKERS - nstarted);
+            break;
+        }
+    }
+    data.ready.wait();
+    data.start.signal();
+    EXPECT_EQ(0, bthread_keytable_pool_destroy(&data.pool));
+    data.destroyed.signal();
+    for (size_t i = 0; i < nstarted; ++i) {
+        EXPECT_EQ(0, pthread_join(workers[i], nullptr));
+    }
+    EXPECT_EQ(nullptr, borrow_keytable(&data.pool));
+    EXPECT_EQ(NTABLES, data.counters.ndestroy.load(butil::memory_order_relaxed));
+    EXPECT_EQ(0, bthread_key_delete(key));
+    EXPECT_EQ(0, pthread_rwlock_destroy(&data.pool.rwlock));
 }
 
 // NOTE: lid is short for 'lock in dtor'.
@@ -578,13 +779,13 @@ static void lid_dtor(void* tls) {
 }
 
 static void lid_worker_impl(bthread_key_t key) {
-    ASSERT_EQ(NULL, bthread_getspecific(key));
+    ASSERT_EQ(nullptr, bthread_getspecific(key));
     ASSERT_EQ(0, bthread_setspecific(key, (void*)lid_seq.fetch_add(1)));
 }
 
 static void* lid_worker(void* arg) {
     lid_worker_impl(*static_cast<bthread_key_t*>(arg));
-    return NULL;
+    return nullptr;
 }
 
 TEST(KeyTest, use_bthread_mutex_in_dtor) {
@@ -597,17 +798,17 @@ TEST(KeyTest, use_bthread_mutex_in_dtor) {
 
     bthread_t bth[8];
     for (size_t i = 0; i < arraysize(bth); ++i) {
-        ASSERT_EQ(0, bthread_start_urgent(&bth[i], NULL, lid_worker, &key));
+        ASSERT_EQ(0, bthread_start_urgent(&bth[i], nullptr, lid_worker, &key));
     }
     pthread_t th[8];
     for (size_t i = 0; i < arraysize(th); ++i) {
-        ASSERT_EQ(0, pthread_create(&th[i], NULL, lid_worker, &key));
+        ASSERT_EQ(0, pthread_create(&th[i], nullptr, lid_worker, &key));
     }
     for (size_t i = 0; i < arraysize(bth); ++i) {
-        ASSERT_EQ(0, bthread_join(bth[i], NULL));
+        ASSERT_EQ(0, bthread_join(bth[i], nullptr));
     }
     for (size_t i = 0; i < arraysize(th); ++i) {
-        ASSERT_EQ(0, pthread_join(th[i], NULL));
+        ASSERT_EQ(0, pthread_join(th[i], nullptr));
     }
     ASSERT_EQ(arraysize(th) + arraysize(bth), lid_seqs.size());
     std::sort(lid_seqs.begin(), lid_seqs.end());

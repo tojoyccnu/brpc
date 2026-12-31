@@ -17,11 +17,13 @@
 
 // Date: 2021/11/17 14:37:53
 
+#include <utility>
 #include <gflags/gflags.h>
 #include <gflags/gflags_declare.h>
 #include "butil/logging.h"                       // LOG
 #include "butil/errno.h"                         // berror
 #include "butil/containers/flat_map.h"           // butil::FlatMap
+#include "butil/memory/scope_guard.h"
 #include "butil/scoped_lock.h"                   // BAIDU_SCOPE_LOCK
 #include "butil/file_util.h"                     // butil::FilePath
 #include "butil/reloadable_flags.h"
@@ -69,11 +71,8 @@ DEFINE_uint32(max_multi_dimension_stats_count, 20000, "Max stats count of a mult
 BUTIL_VALIDATE_GFLAG(max_multi_dimension_stats_count,
                      validator_max_multi_dimension_stats_count);
 
-class MVarEntry {
-public:
-    MVarEntry() : var(NULL) {}
-
-    MVariableBase* var;
+struct MVarEntry {
+    MVariableBase::SharedExposedRef ref;
 };
 
 typedef butil::FlatMap<std::string, MVarEntry> MVarMap;
@@ -85,14 +84,14 @@ struct MVarMapWithLock : public MVarMap {
         if (init(256) != 0) {
             LOG(WARNING) << "Fail to init";
         }
-        pthread_mutex_init(&mutex, NULL);
+        pthread_mutex_init(&mutex, nullptr);
     }
 };
 
 // We have to initialize global map on need because bvar is possibly used
 // before main().
 static pthread_once_t s_mvar_map_once = PTHREAD_ONCE_INIT;
-static MVarMapWithLock* s_mvar_map = NULL;
+static MVarMapWithLock* s_mvar_map = nullptr;
 
 static void init_mvar_map() {
     // It's probably slow to initialize all sub maps, but rpc often expose 
@@ -119,12 +118,21 @@ std::string MVariableBase::get_description() {
 int MVariableBase::describe_exposed(const std::string& name,
                                 std::ostream& os) {
     MVarMapWithLock& m = get_mvar_map();
-    BAIDU_SCOPED_LOCK(m.mutex);
-    MVarEntry* entry = m.seek(name);
-    if (entry == NULL) {
+    ScopedExposedRef var;
+    {
+        BAIDU_SCOPED_LOCK(m.mutex);
+        MVarEntry* entry = m.seek(name);
+        if (entry == nullptr) {
+            return -1;
+        }
+        var.reset(entry->ref);
+    }
+    if (var == nullptr) {
         return -1;
     }
-    entry->var->describe(os);
+    // Call describe() outside the MVarMap lock to avoid deadlock when the user
+    // callback (e.g. Dumper) yields the bthread.
+    var->describe(os);
     return 0;
 }
 
@@ -149,8 +157,12 @@ int MVariableBase::expose_impl(const butil::StringPiece& prefix,
     // expose a variable more than once and calls to expose() are unlikely
     // to contend heavily.
 
-    // remove previous pointer from the map if needed.
+    // Remove previous exposure if needed (hide() waits for in-flight readers
+    // and invalidates `_ref`).
+    // Always start the new exposure with a fresh `_ref`,  because a previous
+    // hide() may have permanently hidden the old `_ref`.
     hide();
+    _ref = detail::make_exposed_ref(this);
     
     // Build the name.
     _name.clear();
@@ -162,9 +174,17 @@ int MVariableBase::expose_impl(const butil::StringPiece& prefix,
         }     
     }
     to_underscored_name(&_name, name);
+
+    bool expose_succeeded = false;
+    BUTIL_SCOPE_EXIT {
+        if (!expose_succeeded) {
+            _name.clear();
+        }
+    };
    
     if (count_exposed() > (size_t)FLAGS_bvar_max_multi_dimension_metric_number) {
-        LOG(ERROR) << "Too many metric seen, overflow detected, max metric count:" << FLAGS_bvar_max_multi_dimension_metric_number;
+        LOG(ERROR) << "Too many metric seen, overflow detected, max metric count:"
+                   << FLAGS_bvar_max_multi_dimension_metric_number;
         return -1;
     }
 
@@ -172,9 +192,10 @@ int MVariableBase::expose_impl(const butil::StringPiece& prefix,
     {
         BAIDU_SCOPED_LOCK(m.mutex);
         MVarEntry* entry = m.seek(_name);
-        if (entry == NULL) {
+        if (entry == nullptr) {
             entry = &m[_name];
-            entry->var = this;
+            entry->ref = _ref;
+            expose_succeeded = true;
             return 0;
         }
     }
@@ -189,33 +210,70 @@ int MVariableBase::expose_impl(const butil::StringPiece& prefix,
     }
 
     LOG(WARNING) << "Already exposed `" << _name << "' whose describe is`"
-               << get_description() << "'";
-    _name.clear();
-    return 0;
+                 << get_description() << "'";
+    return -1;
 }
 
 bool MVariableBase::hide() {
     if (_name.empty()) {
         return false;
     }
-
     MVarMapWithLock& m = get_mvar_map();
-    BAIDU_SCOPED_LOCK(m.mutex);
-    MVarEntry* entry = m.seek(_name);
-    if (entry) {
-        CHECK_EQ(1UL, m.erase(_name));
-    } else {
-        CHECK(false) << "`" << _name << "' must exist";
+    {
+        BAIDU_SCOPED_LOCK(m.mutex);
+        MVarEntry* entry = m.seek(_name);
+        if (entry) {
+            CHECK_EQ(1UL, m.erase(_name));
+        } else {
+            CHECK(false) << "`" << _name << "' must exist";
+        }
     }
+    // Remove previous exposure if needed (hide() waits for in-flight readers
+    // and invalidates `_ref`).
+    // Always start the new exposure with a fresh `_ref`,  because a previous
+    // hide() may have permanently hidden the old `_ref`.
+    if (_ref != nullptr) {
+        _ref->hide_and_wait();
+    }
+
     _name.clear();
     return true;
 }
 
 #ifdef UNIT_TEST
 void MVariableBase::hide_all() {
+    struct MVariableToHide {
+        ScopedExposedRef variable;
+        SharedExposedRef ref;
+    };
+
+    std::vector<MVariableToHide> variables;
     MVarMapWithLock& m = get_mvar_map();
-    BAIDU_SCOPED_LOCK(m.mutex);
-    m.clear();
+    // Snapshot the owners while detaching the map entries. Waiting for readers
+    // must happen outside the MVarMap lock.
+    {
+        BAIDU_SCOPED_LOCK(m.mutex);
+        variables.reserve(m.size());
+        for (MVarMap::const_iterator it = m.begin(); it != m.end(); ++it) {
+            MVariableToHide variable;
+            variable.ref = it->second.ref;
+            variable.variable.reset(variable.ref);
+            if (variable.variable != nullptr) {
+                variables.push_back(std::move(variable));
+            }
+        }
+        m.clear();
+    }
+
+    for (auto& variable : variables) {
+        // Touch the owner while the scoped reference is still held: resetting
+        // it lets a concurrent destructor run to completion, and
+        // hide_and_wait() blocks until the last reference is gone, so it has to
+        // come after reset() rather than before it.
+        variable.variable->_name.clear();
+        variable.variable.reset();
+        variable.ref->hide_and_wait();
+    }
 }
 #endif // end UNIT_TEST
 
@@ -226,7 +284,7 @@ size_t MVariableBase::count_exposed() {
 }
 
 void MVariableBase::list_exposed(std::vector<std::string>* names) {
-    if (names == NULL) {
+    if (names == nullptr) {
         return;
     }
 
@@ -240,9 +298,56 @@ void MVariableBase::list_exposed(std::vector<std::string>* names) {
     }
 }
 
-size_t MVariableBase::dump_exposed(Dumper* dumper, const DumpOptions* options) {
-    if (NULL == dumper) {
-        LOG(ERROR) << "Parameter[dumper] is NULL";
+// Enforces FLAGS_bvar_max_dump_multi_dimension_metric_number over the whole
+// dump rather than only in between two mvars. A composite metric writes a
+// dozen lines or more per label set, so a single MultiDimension<Histogram>
+// holding the label sets max_multi_dimension_stats_count allows is already
+// hundreds of thousands of lines, all of which reached the output before
+// anyone got to look at the count.
+class LimitedDumper : public Dumper {
+public:
+    LimitedDumper(Dumper* dumper, size_t max_metric_count)
+        : _dumper(dumper), _left(max_metric_count), _truncated(false) {}
+
+    bool dump(const std::string& name, const butil::StringPiece& desc) override {
+        return take_one() && _dumper->dump(name, desc);
+    }
+    bool dump_mvar(const std::string& name, const butil::StringPiece& desc) override {
+        return take_one() && _dumper->dump_mvar(name, desc);
+    }
+    // A comment is not a metric of its own, but one that no sample may follow
+    // would be left dangling.
+    bool dump_comment(const std::string& name, const std::string& type) override {
+        if (_left == 0) {
+            _truncated = true;
+            return false;
+        }
+        return _dumper->dump_comment(name, type);
+    }
+
+    // True once the budget is gone, whether or not anything was refused yet.
+    bool exhausted() const { return _left == 0; }
+    // True if something was actually refused.
+    bool truncated() const { return _truncated; }
+
+private:
+    bool take_one() {
+        if (_left == 0) {
+            _truncated = true;
+            return false;
+        }
+        --_left;
+        return true;
+    }
+
+    Dumper* _dumper;
+    size_t _left;
+    bool _truncated;
+};
+
+int MVariableBase::dump_exposed(Dumper* dumper, const DumpOptions* options) {
+    if (nullptr == dumper) {
+        LOG(ERROR) << "Parameter[dumper] is nullptr";
         return -1;
     }
     DumpOptions opt;
@@ -251,17 +356,31 @@ size_t MVariableBase::dump_exposed(Dumper* dumper, const DumpOptions* options) {
     }
     std::vector<std::string> mvars;
     list_exposed(&mvars);
+    // The validator of the flag keeps it non negative.
+    LimitedDumper limited_dumper(
+        dumper, static_cast<size_t>(FLAGS_bvar_max_dump_multi_dimension_metric_number));
     size_t n = 0;
-    for (auto& mvar : mvars) {
-        MVarMapWithLock& m = get_mvar_map();
-        BAIDU_SCOPED_LOCK(m.mutex);
-        MVarEntry* entry = m.seek(mvar);
-        if (entry) {
-            n += entry->var->dump(dumper, &opt);
+    for (size_t i = 0; i < mvars.size(); ++i) {
+        ScopedExposedRef var;
+        {
+            MVarMapWithLock& m = get_mvar_map();
+            BAIDU_SCOPED_LOCK(m.mutex);
+            MVarEntry* entry = m.seek(mvars[i]);
+            if (entry) {
+                var.reset(entry->ref);
+            }
         }
-        if (n > static_cast<size_t>(FLAGS_bvar_max_dump_multi_dimension_metric_number)) {
-            LOG(WARNING) << "truncated because of exceed max dump multi dimension label number["
-                         << FLAGS_bvar_max_dump_multi_dimension_metric_number << "]";
+        if (var != nullptr) {
+            // Call dump() outside the MVarMap lock to avoid deadlock when the dump()
+            // yields the bthread.
+            n += var->dump(&limited_dumper, &opt);
+        }
+        if (limited_dumper.exhausted()) {
+            // An exact fit on the last mvar has lost nothing.
+            if (limited_dumper.truncated() || i + 1 < mvars.size()) {
+                LOG(WARNING) << "truncated because of exceed max dump multi dimension label number["
+                             << FLAGS_bvar_max_dump_multi_dimension_metric_number << "]";
+            }
             break;
         }
     }

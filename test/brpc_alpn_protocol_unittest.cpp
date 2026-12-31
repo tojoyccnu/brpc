@@ -28,7 +28,7 @@
 #include "butil/fd_guard.h"
 #include "echo.pb.h"
 
-DEFINE_string(listen_addr, "0.0.0.0:8011", "Server listen address.");
+DEFINE_string(listen_addr, "0.0.0.0:0", "Server listen address.");
 
 int main(int argc, char* argv[]) {
     testing::InitGoogleTest(&argc, argv);
@@ -89,8 +89,7 @@ public:
                 reinterpret_cast<const unsigned char*>(raw_alpn.data()), raw_alpn.size());
     
         // TCP connect.
-        butil::EndPoint endpoint;
-        butil::str2endpoint(FLAGS_listen_addr.data(), &endpoint);
+        const butil::EndPoint endpoint = _server.listen_address();
 
         int cli_fd = butil::tcp_connect(endpoint, nullptr);
         butil::fd_guard guard(cli_fd);
@@ -116,6 +115,35 @@ private:
     brpc::Server _server;
     EchoServerImpl _echo_server_impl;
 };
+
+TEST(ALPNProtocolToStringTest, OnlyHttpIsMappedToHttp11) {
+    // http is encoded with its ALPN name.
+    const std::string http = brpc::ALPNProtocolToString(
+        brpc::AdaptiveProtocolType("http"));
+    ASSERT_EQ("http/1.1", http.substr(1));
+
+    // A protocol whose name merely starts with "http" keeps its own name,
+    // otherwise TLS could negotiate HTTP/1.1 without an http handler.
+    const std::string http_alt = brpc::ALPNProtocolToString(
+        brpc::AdaptiveProtocolType("http_alt"));
+    ASSERT_EQ("http_alt", http_alt.substr(1));
+}
+
+TEST(ALPNProtocolToStringTest, LengthIsEncodedAsUnsignedByte) {
+    // 128 bytes must be encoded as 0x80 (not a negative char) and all bytes
+    // must be kept.
+    const std::string name(128, 'a');
+    const std::string raw = brpc::ALPNProtocolToString(
+        brpc::AdaptiveProtocolType(name));
+    ASSERT_EQ(129u, raw.size());
+    ASSERT_EQ(128, static_cast<int>(static_cast<unsigned char>(raw[0])));
+    ASSERT_EQ(name, raw.substr(1));
+
+    // Names longer than 255 bytes cannot be encoded and are rejected.
+    const std::string too_long(256, 'a');
+    ASSERT_TRUE(brpc::ALPNProtocolToString(
+                    brpc::AdaptiveProtocolType(too_long)).empty());
+}
 
 TEST_F(ALPNTest, Server) {
     // Server alpn support h2 http baidu_std, test the following case:

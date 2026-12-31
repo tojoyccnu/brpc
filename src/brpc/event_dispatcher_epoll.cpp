@@ -94,21 +94,22 @@ int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
 }
 
 bool EventDispatcher::Running() const {
-    return !_stop  && _event_dispatcher_fd >= 0 && _tid != 0;
+    return !_stop.load(butil::memory_order_relaxed) &&
+           _event_dispatcher_fd >= 0 && _tid != 0;
 }
 
 void EventDispatcher::Stop() {
-    _stop = true;
+    _stop.store(true, butil::memory_order_relaxed);
 
     if (_event_dispatcher_fd >= 0) {
-        epoll_event evt = { EPOLLOUT,  { NULL } };
+        epoll_event evt = { EPOLLOUT,  { nullptr } };
         epoll_ctl(_event_dispatcher_fd, EPOLL_CTL_ADD, _wakeup_fds[1], &evt);
     }
 }
 
 void EventDispatcher::Join() {
     if (_tid) {
-        bthread_join(_tid, NULL);
+        bthread_join(_tid, nullptr);
         _tid = 0;
     }
 }
@@ -152,7 +153,7 @@ int EventDispatcher::UnregisterEvent(IOEventDataId event_data_id,
 #endif
         return epoll_ctl(_event_dispatcher_fd, EPOLL_CTL_MOD, fd, &evt);
     } else {
-        return epoll_ctl(_event_dispatcher_fd, EPOLL_CTL_DEL, fd, NULL);
+        return epoll_ctl(_event_dispatcher_fd, EPOLL_CTL_DEL, fd, nullptr);
     }
     return -1;
 }
@@ -182,7 +183,7 @@ int EventDispatcher::RemoveConsumer(int fd) {
     // from epoll again! If the fd was level-triggered and there's data left,
     // epoll_wait will keep returning events of the fd continuously, making
     // program abnormal.
-    if (epoll_ctl(_event_dispatcher_fd, EPOLL_CTL_DEL, fd, NULL) < 0) {
+    if (epoll_ctl(_event_dispatcher_fd, EPOLL_CTL_DEL, fd, nullptr) < 0) {
         PLOG(WARNING) << "Fail to remove fd=" << fd << " from epfd=" << _event_dispatcher_fd;
         return -1;
     }
@@ -197,11 +198,11 @@ void* EventDispatcher::RunThis(void* arg) {
         meta->priority_index = ed->_priority_index;
     }
     ed->Run();
-    return NULL;
+    return nullptr;
 }
 
 void EventDispatcher::Run() {
-    while (!_stop) {
+    while (!_stop.load(butil::memory_order_relaxed)) {
         epoll_event e[32];
 #ifdef BRPC_ADDITIONAL_EPOLL
         // Performance downgrades in examples.
@@ -212,10 +213,7 @@ void EventDispatcher::Run() {
 #else
         const int n = epoll_wait(_event_dispatcher_fd, e, ARRAY_SIZE(e), -1);
 #endif
-        if (_stop) {
-            // epoll_ctl/epoll_wait should have some sort of memory fencing
-            // guaranteeing that we(after epoll_wait) see _stop set before
-            // epoll_ctl.
+        if (_stop.load(butil::memory_order_relaxed)) {
             break;
         }
         if (n < 0) {
@@ -232,18 +230,18 @@ void EventDispatcher::Run() {
                 || (e[i].events & has_epollrdhup)
 #endif
                 ) {
-                int64_t start_ns = butil::cpuwide_time_ns();
+                int64_t start_us = butil::cpuwide_time_us();
                 // We don't care about the return value.
                 CallInputEventCallback(e[i].data.u64, e[i].events, _thread_attr);
-                (*g_edisp_read_lantency) << (butil::cpuwide_time_ns() - start_ns);
+                (*g_edisp_read_lantency) << (butil::cpuwide_time_us() - start_us);
             }
         }
         for (int i = 0; i < n; ++i) {
             if (e[i].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
-                int64_t start_ns = butil::cpuwide_time_ns();
+                int64_t start_us = butil::cpuwide_time_us();
                 // We don't care about the return value.
                 CallOutputEventCallback(e[i].data.u64, e[i].events, _thread_attr);
-                (*g_edisp_write_lantency) << (butil::cpuwide_time_ns() - start_ns);
+                (*g_edisp_write_lantency) << (butil::cpuwide_time_us() - start_us);
             }
         }
     }

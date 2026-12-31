@@ -101,13 +101,13 @@ const Protocol* FindProtocol(ProtocolType type) {
     const size_t index = type;
     if (index >= MAX_PROTOCOL_SIZE) {
         LOG(ERROR) << "ProtocolType=" << type << " is out of range";
-        return NULL;
+        return nullptr;
     }
     ProtocolEntry* const protocol_map = get_protocol_map();
     if (protocol_map[index].valid.load(butil::memory_order_acquire)) {
         return &protocol_map[index].protocol;
     }
-    return NULL;
+    return nullptr;
 }
 
 void ListProtocols(std::vector<Protocol>* vec) {
@@ -135,6 +135,13 @@ void SerializeRequestDefault(butil::IOBuf* buf, Controller* cntl,
     // Check sanity of request.
     if (!request) {
         return cntl->SetFailed(EREQUEST, "`request' is NULL");
+    }
+    // The generated SerializedRequestBase shares this descriptor and has reflection.
+    if (request->GetDescriptor() == SerializedRequest::descriptor()) {
+        // RPC dumps contain the wire payload, including any compression.
+        const auto* serialized = static_cast<const SerializedRequest*>(request);
+        buf->append(serialized->serialized_data());
+        return;
     }
     if (!request->IsInitialized()) {
         return cntl->SetFailed(
@@ -193,7 +200,7 @@ const char* ProtocolTypeToString(ProtocolType type) {
     GlobalInitializeOrDie();
     
     const Protocol* p = FindProtocol(type);
-    if (p != NULL) {
+    if (p != nullptr) {
         return p->name;
     }
     return "unknown";

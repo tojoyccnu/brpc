@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <vector>
 #include <google/protobuf/descriptor.h>         // MethodDescriptor
 #include <google/protobuf/message.h>            // Message
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -148,7 +149,8 @@ ParseResult ParseRpcMessage(butil::IOBuf* source, Socket* socket,
 bool SerializeRpcMessage(const google::protobuf::Message& message,
                          Controller& cntl, ContentType content_type,
                          CompressType compress_type, ChecksumType checksum_type,
-                         butil::IOBuf* buf) {
+                         butil::IOBuf* buf,
+                         const butil::IOBuf* checksum_attachment) {
     auto serialize = [&](Serializer& serializer) -> bool {
         bool ok;
         if (COMPRESS_TYPE_NONE == compress_type) {
@@ -156,12 +158,12 @@ bool SerializeRpcMessage(const google::protobuf::Message& message,
             ok = serializer.SerializeTo(&stream);
         } else {
             const CompressHandler* handler = FindCompressHandler(compress_type);
-            if (NULL == handler) {
+            if (nullptr == handler) {
                 return false;
             }
             ok = handler->Compress(serializer, buf);
         }
-        ChecksumIn checksum_in{buf, &cntl};
+        ChecksumIn checksum_in{buf, &cntl, checksum_attachment};
         ComputeDataChecksum(checksum_in, checksum_type);
         return ok;
     };
@@ -231,8 +233,16 @@ static bool SerializeResponse(const google::protobuf::Message& res,
     ContentType content_type = cntl.response_content_type();
     CompressType compress_type = cntl.response_compress_type();
     ChecksumType checksum_type = cntl.response_checksum_type();
+    const butil::IOBuf* checksum_attachment = nullptr;
+    if (cntl.response_checksum_attachment()) {
+        // See the same check in SerializeRpcRequest() for the rationale;
+        // baidu_std never sets this flag itself but we defend anyway.
+        if (!cntl.is_response_read_progressively()) {
+            checksum_attachment = &cntl.response_attachment();
+        }
+    }
     if (!SerializeRpcMessage(res, cntl, content_type, compress_type,
-                             checksum_type, &buf)) {
+                             checksum_type, &buf, checksum_attachment)) {
         cntl.SetFailed(ERESPONSE,
                        "Fail to serialize response=%s, "
                        "ContentType=%s, CompressType=%s, ChecksumType=%s",
@@ -269,6 +279,12 @@ struct BaiduProxyPBMessages : public RpcPBMessages {
 };
 }
 
+static bool IsBaiduMasterService(const Server* server,
+                                 const butil::EndPoint& local_side) {
+    return nullptr != server->options().baidu_master_service &&
+           !IsInternalPort(*server, local_side);
+}
+
 // Used by UT, can't be static.
 void SendRpcResponse(int64_t correlation_id, Controller* cntl,
                      RpcPBMessages* messages, const Server* server,
@@ -280,8 +296,8 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     }
     Socket* sock = accessor.get_sending_socket();
 
-    const google::protobuf::Message* req = NULL == messages ? NULL : messages->Request();
-    const google::protobuf::Message* res = NULL == messages ? NULL : messages->Response();
+    const google::protobuf::Message* req = nullptr == messages ? nullptr : messages->Request();
+    const google::protobuf::Message* res = nullptr == messages ? nullptr : messages->Response();
 
     // Recycle resources at the end of this function.
     BRPC_SCOPE_EXIT {
@@ -292,15 +308,15 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
 
         std::unique_ptr<Controller, LogErrorTextAndDelete> recycle_cntl(cntl);
 
-        if (NULL == messages) {
+        if (nullptr == messages) {
             return;
         }
 
         cntl->CallAfterRpcResp(req, res);
-        if (NULL == server->options().baidu_master_service) {
-            server->options().rpc_pb_message_factory->Return(messages);
-        } else {
+        if (IsBaiduMasterService(server, cntl->local_side())) {
             BaiduProxyPBMessages::Return(static_cast<BaiduProxyPBMessages*>(messages));
+        } else {
+            server->options().rpc_pb_message_factory->Return(messages);
         }
     };
     
@@ -313,12 +329,39 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
         sock->SetFailed();
         return;
     }
+
+    // Bind the whole batch before advertising any stream IDs. A client may
+    // send a frame on any of them as soon as it receives the response.
+    std::vector<StreamUniquePtr> response_stream_ptrs(response_stream_ids.size());
+    for (size_t i = 0; i < response_stream_ids.size(); ++i) {
+        const StreamId id = response_stream_ids[i];
+        StreamUniquePtr& stream = response_stream_ptrs[i];
+        if (Stream::Address(id, &stream) == 0 &&
+            stream->SetHostSocket(sock) == 0) {
+            continue;
+        }
+        const bool socket_failed = sock->Failed();
+        if (socket_failed || !cntl->Failed()) {
+            cntl->SetFailed(EINVAL, "Fail to bind stream=%" PRIu64 " to %s",
+                            id, sock->description().c_str());
+        }
+        Stream::SetFailed(response_stream_ids, cntl->ErrorCode(),
+                          "%s", cntl->ErrorText().c_str());
+        if (socket_failed) {
+            return;
+        }
+        // A local stream can close while the RPC socket is still usable.
+        // Send an error response without a partial list of stream IDs.
+        response_stream_ptrs.clear();
+        break;
+    }
+
     bool append_body = false;
     butil::IOBuf res_body;
-    // `res' can be NULL here, in which case we don't serialize it
+    // `res' can be nullptr here, in which case we don't serialize it
     // If user calls `SetFailed' on Controller, we don't serialize
     // response either
-    if (res != NULL && !cntl->Failed()) {
+    if (res != nullptr && !cntl->Failed()) {
         append_body = SerializeResponse(*res, *cntl, res_body);
     }
 
@@ -349,24 +392,19 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     meta.set_content_type(cntl->response_content_type());
     meta.set_checksum_type(cntl->response_checksum_type());
     meta.set_checksum_value(accessor.checksum_value());
+    if (cntl->response_checksum_attachment()) {
+        meta.set_checksum_with_attachment(true);
+    }
     if (attached_size > 0) {
         meta.set_attachment_size(attached_size);
     }
     StreamId response_stream_id = INVALID_STREAM_ID;
-    SocketUniquePtr stream_ptr;
-    if (!response_stream_ids.empty()) {
+    if (!response_stream_ptrs.empty()) {
         response_stream_id = response_stream_ids[0];
-        if (Socket::Address(response_stream_id, &stream_ptr) == 0) {
-            Stream* s = (Stream *) stream_ptr->conn();
-            StreamSettings *stream_settings = meta.mutable_stream_settings();
-            s->FillSettings(stream_settings);
-            s->SetHostSocket(sock);
-            for (size_t i = 1; i < response_stream_ids.size(); ++i) {
-                stream_settings->mutable_extra_stream_ids()->Add(response_stream_ids[i]);
-            }
-        } else {
-            LOG(WARNING) << "Stream=" << response_stream_id 
-                         << " was closed before sending response";
+        StreamSettings* stream_settings = meta.mutable_stream_settings();
+        response_stream_ptrs[0]->FillSettings(stream_settings);
+        for (size_t i = 1; i < response_stream_ids.size(); ++i) {
+            stream_settings->add_extra_stream_ids(response_stream_ids[i]);
         }
     }
 
@@ -415,23 +453,9 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
             return;
         }
 
-        // Now it's ok the mark these server-side streams as connected as all the
-        // written user data would follower the RPC response.
-        // Reuse stream_ptr to avoid address first stream id again
-        if (stream_ptr) {
-            ((Stream*)stream_ptr->conn())->SetConnected();
-        }
-        for (size_t i = 1; i < response_stream_ids.size(); ++i) {
-            StreamId extra_stream_id = response_stream_ids[i];
-            SocketUniquePtr extra_stream_ptr;
-            if (Socket::Address(extra_stream_id, &extra_stream_ptr) == 0) {
-                Stream* extra_stream = (Stream *) extra_stream_ptr->conn();
-                extra_stream->SetHostSocket(sock);
-                extra_stream->SetConnected();
-            } else {
-                LOG(WARNING) << "Stream=" << extra_stream_id
-                             << " was closed before sending response";
-            }
+        // Queue the response before flushing any pending stream writes.
+        for (const auto& stream : response_stream_ptrs) {
+            stream->SetConnected();
         }
     } else{
         // Have the risk of unlimited pending responses, in which case, tell
@@ -498,9 +522,10 @@ void EndRunningCallMethodInPool(
 bool DeserializeRpcMessage(const butil::IOBuf& data, Controller& cntl,
                            ContentType content_type, CompressType compress_type,
                            ChecksumType checksum_type,
-                           google::protobuf::Message* message) {
+                           google::protobuf::Message* message,
+                           const butil::IOBuf* checksum_attachment) {
     auto deserialize = [&](Deserializer& deserializer) -> bool {
-        ChecksumIn checksum_in{&data, &cntl};
+        ChecksumIn checksum_in{&data, &cntl, checksum_attachment};
         bool ok = VerifyDataChecksum(checksum_in, checksum_type);
         if (!ok) {
             return ok;
@@ -510,7 +535,7 @@ bool DeserializeRpcMessage(const butil::IOBuf& data, Controller& cntl,
             ok = deserializer.DeserializeFrom(&stream);
         } else {
             const CompressHandler* handler = FindCompressHandler(compress_type);
-            if (NULL == handler) {
+            if (nullptr == handler) {
                 return false;
             }
             ok = handler->Decompress(data, &deserializer);
@@ -594,13 +619,9 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
         sample->submit(start_parse_us);
     }
 
-    std::unique_ptr<Controller> cntl(new (std::nothrow) Controller);
-    if (NULL == cntl.get()) {
-        LOG(WARNING) << "Fail to new Controller";
-        return;
-    }
+    std::unique_ptr<Controller> cntl(new Controller);
 
-    RpcPBMessages* messages = NULL;
+    RpcPBMessages* messages = nullptr;
 
     ServerPrivateAccessor server_accessor(server);
     ControllerPrivateAccessor accessor(cntl.get());
@@ -618,6 +639,7 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
     cntl->set_request_content_type(meta.content_type());
     cntl->set_request_compress_type((CompressType)meta.compress_type());
     cntl->set_request_checksum_type((ChecksumType)meta.checksum_type());
+    cntl->set_request_checksum_attachment(meta.checksum_with_attachment());
     cntl->set_rpc_received_us(msg->received_us());
     accessor.set_checksum_value(meta.checksum_value());
     accessor.set_server(server)
@@ -659,7 +681,7 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
         span->set_request_size(msg->payload.size() + msg->meta.size() + 12);
     }
 
-    MethodStatus* method_status = NULL;
+    MethodStatus* method_status = nullptr;
     do {
         if (!server->IsRunning()) {
             cntl->SetFailed(ELOGOFF, "Server is stopping");
@@ -681,30 +703,27 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
 
         const int req_size = static_cast<int>(msg->payload.size());
         if (meta.has_attachment_size()) {
-            if (req_size < meta.attachment_size()) {
+            if (meta.attachment_size() < 0 ||
+                req_size < meta.attachment_size()) {
                 cntl->SetFailed(EREQUEST,
-                    "attachment_size=%d is larger than request_size=%d",
+                    "Invalid attachment_size=%d (request_size=%d)",
                     meta.attachment_size(), req_size);
                 break;
             }
         }
 
-        google::protobuf::Service* svc = NULL;
-        google::protobuf::MethodDescriptor* method = NULL;
-        if (NULL != server->options().baidu_master_service) {
-          if (socket->is_overcrowded() &&
+        google::protobuf::Service* svc = nullptr;
+        google::protobuf::MethodDescriptor* method = nullptr;
+        if (IsBaiduMasterService(server, cntl->local_side())) {
+            if (socket->is_overcrowded() &&
               !server->options().ignore_eovercrowded &&
               !server->options().baidu_master_service->ignore_eovercrowded()) {
-            cntl->SetFailed(EOVERCROWDED, "Connection to %s is overcrowded",
-                            butil::endpoint2str(socket->remote_side()).c_str());
-            break;
-          }
-            svc = server->options().baidu_master_service;
-            auto sampled_request = new (std::nothrow) SampledRequest;
-            if (NULL == sampled_request) {
-                cntl->SetFailed(ENOMEM, "Fail to get sampled_request");
-                break;
+                  cntl->SetFailed(EOVERCROWDED, "Connection to %s is overcrowded",
+                                  butil::endpoint2str(socket->remote_side()).c_str());
+                  break;
             }
+            svc = server->options().baidu_master_service;
+            auto sampled_request = new SampledRequest;
             sampled_request->meta.set_service_name(request_meta.service_name());
             sampled_request->meta.set_method_name(request_meta.method_name());
             cntl->reset_sampled_request(sampled_request);
@@ -714,10 +733,8 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             if (method_status) {
                 int rejected_cc = 0;
                 if (!method_status->OnRequested(&rejected_cc, cntl.get())) {
-                    cntl->SetFailed(
-                        ELIMIT,
-                        "Rejected by %s's ConcurrencyLimiter, concurrency=%d",
-                        butil::class_name<BaiduMasterService>(), rejected_cc);
+                    cntl->SetFailed(ELIMIT, "Rejected by %s's ConcurrencyLimiter, concurrency=%d",
+                                    butil::class_name<BaiduMasterService>(), rejected_cc);
                     break;
                 }
             }
@@ -726,9 +743,8 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             }
 
             messages = BaiduProxyPBMessages::Get();
-            msg->payload.cutn(
-                &((SerializedRequest*)messages->Request())->serialized_data(),
-                req_size - meta.attachment_size());
+            msg->payload.cutn(&((SerializedRequest*)messages->Request())->serialized_data(),
+                              req_size - meta.attachment_size());
             if (!msg->payload.empty()) {
                 cntl->request_attachment().swap(msg->payload);
             }
@@ -739,9 +755,9 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             if (svc_name.find('.') == butil::StringPiece::npos) {
                 const Server::ServiceProperty* sp =
                     server_accessor.FindServicePropertyByName(svc_name);
-                if (NULL == sp) {
+                if (nullptr == sp) {
                     cntl->SetFailed(ENOSERVICE, "Fail to find service=%s",
-                        request_meta.service_name().c_str());
+                                    request_meta.service_name().c_str());
                     break;
                 }
                 svc_name = sp->service->GetDescriptor()->full_name();
@@ -749,16 +765,21 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             const Server::MethodProperty* mp =
                 server_accessor.FindMethodPropertyByFullName(
                     svc_name, request_meta.method_name());
-            if (NULL == mp) {
+            if (nullptr == mp) {
                 cntl->SetFailed(ENOMETHOD, "Fail to find method=%s/%s",
                                 request_meta.service_name().c_str(),
                                 request_meta.method_name().c_str());
                 break;
-            } else if (mp->service->GetDescriptor() == BadMethodService::descriptor()) {
+            }
+            if (RejectBuiltinAccess(cntl.get(), *server, mp) ||
+                RejectNonBuiltinAccessFromInternalPort(cntl.get(), *server, mp)) {
+                break;
+            }
+            if (mp->service->GetDescriptor() == BadMethodService::descriptor()) {
                 BadMethodRequest breq;
                 BadMethodResponse bres;
                 breq.set_service_name(request_meta.service_name());
-                mp->service->CallMethod(mp->method, cntl.get(), &breq, &bres, NULL);
+                mp->service->CallMethod(mp->method, cntl.get(), &breq, &bres, nullptr);
                 break;
             }
             if (socket->is_overcrowded() &&
@@ -808,9 +829,16 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                 static_cast<ChecksumType>(meta.checksum_type());
             messages =
                 server->options().rpc_pb_message_factory->Get(*svc, *method);
+            // request_attachment() has already been filled in above (swapped
+            // out of msg->payload) before we get here, so it's safe to fold
+            // it into the checksum now when the client asked us to.
+            const butil::IOBuf* checksum_attachment =
+                cntl->request_checksum_attachment() ?
+                &cntl->request_attachment() : nullptr;
             if (!DeserializeRpcMessage(req_buf, *cntl, content_type,
                                        compress_type, checksum_type,
-                                       messages->Request())) {
+                                       messages->Request(),
+                                       checksum_attachment)) {
                 cntl->SetFailed(
                     EREQUEST,
                     "Fail to parse request=%s, ContentType=%s, "
@@ -877,7 +905,7 @@ bool VerifyRpcRequest(const InputMessageBase* msg_base) {
         return false;
     }
     const Authenticator* auth = server->options().auth;
-    if (NULL == auth) {
+    if (nullptr == auth) {
         // Fast pass (no authentication)
         return true;
     }
@@ -918,7 +946,7 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     }
 
     const bthread_id_t cid = { static_cast<uint64_t>(meta.correlation_id()) };
-    Controller* cntl = NULL;
+    Controller* cntl = nullptr;
 
     StreamId remote_stream_id = meta.has_stream_settings() ? meta.stream_settings().stream_id(): INVALID_STREAM_ID;
 
@@ -935,7 +963,23 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
         }
         return;
     }
-    
+
+    if (cntl == nullptr || !ControllerPrivateAccessor(cntl)
+            .does_response_match_request_socket(cid, msg->socket()->id())) {
+        LOG(WARNING) << "correlation_id=" << cid.value
+                     << " of the response from " << *msg->socket()
+                     << " does not match a request sent over it, drop it";
+        CHECK_EQ(0, bthread_id_unlock(cid));
+        if (remote_stream_id != INVALID_STREAM_ID) {
+            SendStreamRst(msg->socket(), remote_stream_id);
+            const auto& extra_stream_ids = meta.stream_settings().extra_stream_ids();
+            for (int i = 0; i < extra_stream_ids.size(); ++i) {
+                SendStreamRst(msg->socket(), extra_stream_ids[i]);
+            }
+        }
+        return;
+    }
+
     ControllerPrivateAccessor accessor(cntl);
     if (remote_stream_id != INVALID_STREAM_ID) {
         accessor.set_remote_stream_settings(
@@ -969,9 +1013,10 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
         const int res_size = msg->payload.length();
         butil::IOBuf* res_buf_ptr = &msg->payload;
         if (meta.has_attachment_size()) {
-            if (meta.attachment_size() > res_size) {
+            if (meta.attachment_size() < 0 ||
+                meta.attachment_size() > res_size) {
                 cntl->SetFailed(
-                    ERESPONSE, "attachment_size=%d is larger than response_size=%d",
+                    ERESPONSE, "Invalid attachment_size=%d (response_size=%d)",
                     meta.attachment_size(), res_size);
                 break;
             }
@@ -987,14 +1032,23 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
         cntl->set_response_content_type(content_type);
         cntl->set_response_compress_type(compress_type);
         cntl->set_response_checksum_type(checksum_type);
+        cntl->set_response_checksum_attachment(meta.checksum_with_attachment());
         accessor.set_checksum_value(meta.checksum_value());
         if (cntl->response()) {
+            // response_attachment() has already been filled in above (swapped
+            // out of msg->payload) before we get here, so it's safe to fold
+            // it into the checksum now when the server told us to.
+            const butil::IOBuf* checksum_attachment =
+                cntl->response_checksum_attachment() ?
+                &cntl->response_attachment() : nullptr;
             if (cntl->response()->GetDescriptor() == SerializedResponse::descriptor()) {
+                // res_buf_ptr is not used afterwards; transfer its BlockRefs directly.
                 ((SerializedResponse*)cntl->response())->
-                    serialized_data().append(*res_buf_ptr);
+                    serialized_data().append(res_buf_ptr->movable());
             } else if (!DeserializeRpcMessage(*res_buf_ptr, *cntl, content_type,
                                               compress_type, checksum_type,
-                                              cntl->response())) {
+                                              cntl->response(),
+                                              checksum_attachment)) {
                 cntl->SetFailed(
                     EREQUEST,
                     "Fail to parse response=%s, ContentType=%s, "
@@ -1015,7 +1069,7 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
 void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
                          const google::protobuf::Message* request) {
     // Check sanity of request.
-    if (NULL == request) {
+    if (nullptr == request) {
         return cntl->SetFailed(EREQUEST, "`request' is NULL");
     }
     if (request->GetDescriptor() == SerializedRequest::descriptor()) {
@@ -1030,8 +1084,19 @@ void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
     ContentType content_type = cntl->request_content_type();
     CompressType compress_type = cntl->request_compress_type();
     ChecksumType checksum_type = cntl->request_checksum_type();
+    const butil::IOBuf* checksum_attachment = nullptr;
+    if (cntl->request_checksum_attachment()) {
+        // Progressive reading (HTTP-only feature) hands the attachment to
+        // the user piece by piece as it arrives, so there's no single,
+        // complete IOBuf to fold into the checksum here. baidu_std (this
+        // protocol) never sets FLAGS_READ_PROGRESSIVELY itself, but guard
+        // against a Controller that's reused/misconfigured across protocols.
+        if (!cntl->is_response_read_progressively()) {
+            checksum_attachment = &cntl->request_attachment();
+        }
+    }
     if (!SerializeRpcMessage(*request, *cntl, content_type, compress_type,
-                             checksum_type, request_buf)) {
+                             checksum_type, request_buf, checksum_attachment)) {
         return cntl->SetFailed(
             EREQUEST,
             "Fail to compress request=%s, "
@@ -1065,7 +1130,10 @@ void PackRpcRequest(butil::IOBuf* req_buf,
         meta.set_compress_type(cntl->request_compress_type());
         meta.set_checksum_type(cntl->request_checksum_type());
         meta.set_checksum_value(accessor.checksum_value());
-    } else if (NULL != cntl->sampled_request()) {
+        if (cntl->request_checksum_attachment()) {
+            meta.set_checksum_with_attachment(true);
+        }
+    } else if (nullptr != cntl->sampled_request()) {
         // Replaying. Keep service-name as the one seen by server.
         request_meta->set_service_name(cntl->sampled_request()->meta.service_name());
         request_meta->set_method_name(cntl->sampled_request()->meta.method_name());
@@ -1086,12 +1154,12 @@ void PackRpcRequest(butil::IOBuf* req_buf,
     if (!request_stream_ids.empty()) {
         StreamSettings* stream_settings = meta.mutable_stream_settings();
         StreamId request_stream_id = request_stream_ids[0];
-        SocketUniquePtr ptr;
-        if (Socket::Address(request_stream_id, &ptr) != 0) {
+        StreamUniquePtr ptr;
+        if (Stream::Address(request_stream_id, &ptr) != 0) {
             return cntl->SetFailed(EREQUEST, "Stream=%" PRIu64 " was closed",
                                    request_stream_id);
         }
-        Stream* s = (Stream*) ptr->conn();
+        Stream* s = ptr.get();
         s->FillSettings(stream_settings);
         for (size_t i = 1; i < request_stream_ids.size(); ++i) {
             stream_settings->mutable_extra_stream_ids()->Add(request_stream_ids[i]);

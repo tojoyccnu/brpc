@@ -167,7 +167,7 @@ friend class GlobalValue<self_type>;
     struct Agent : public butil::LinkNode<Agent> {
         ~Agent() {
             self_shared_type c = combiner.lock();
-            if (NULL != c) {
+            if (nullptr != c) {
                 c->commit_and_erase(this);
             }
         }
@@ -205,17 +205,30 @@ friend class GlobalValue<self_type>;
         // 
         // NOTE: Only available to non-atomic types.
         template <typename Op>
-        void merge_global(const Op &op, self_shared_type& c) {
-            const self_shared_type& c_ref = NULL != c ? c : combiner.lock();
-            if (NULL != c_ref) {
-                GlobalValue<self_type> g(this, c_ref.get());
-                element.merge_global(op, g);
+        void merge_global(const Op &op, const self_shared_type& c) {
+            // The caller keeps c alive during the merge. A conditional
+            // expression mixing c and combiner.lock() would copy c into a
+            // temporary shared_ptr, even when c is non-null.
+            if (c != nullptr) {
+                merge_global_impl(op, c.get());
+                return;
+            }
+            self_shared_type hold = combiner.lock();
+            if (hold != nullptr) {
+                merge_global_impl(op, hold.get());
             }
         }
 
         ElementContainer<ElementTp> element;
     private:
     friend class AgentCombiner<ResultTp, ElementTp, BinaryOp>;
+
+        template <typename Op>
+        void merge_global_impl(const Op& op, self_type* c) {
+            GlobalValue<self_type> g(this, c);
+            element.merge_global(op, g);
+        }
+
         self_weak_type combiner;
     };
 
@@ -304,7 +317,7 @@ friend class GlobalValue<self_type>;
 
     // Always called from the thread owning the agent.
     void commit_and_erase(Agent* agent) {
-        if (NULL == agent) {
+        if (nullptr == agent) {
             return;
         }
         ElementTp local;
@@ -318,7 +331,7 @@ friend class GlobalValue<self_type>;
 
     // Always called from the thread owning the agent
     void commit_and_clear(Agent* agent) {
-        if (NULL == agent) {
+        if (nullptr == agent) {
             return;
         }
         ElementTp prev;
@@ -327,15 +340,24 @@ friend class GlobalValue<self_type>;
         call_op_returning_void(_op, _global_result, prev);
     }
 
+    AgentId agent_id() const { return _id; }
+
+    // The caller must keep the combiner owning id alive. An allocated TLS
+    // slot may still be unbound, or belong to an expired combiner after reuse.
+    inline static Agent* get_bound_tls_agent(AgentId id) {
+        Agent* agent = AgentGroup::get_tls_agent(id);
+        return agent && !agent->combiner.expired() ? agent : nullptr;
+    }
+
     // We need this function to be as fast as possible.
     Agent* get_or_create_tls_agent() {
         Agent* agent = AgentGroup::get_tls_agent(_id);
         if (!agent) {
             // Create the agent
             agent = AgentGroup::get_or_create_tls_agent(_id);
-            if (NULL == agent) {
+            if (nullptr == agent) {
                 LOG(FATAL) << "Fail to create agent";
-                return NULL;
+                return nullptr;
             }
         }
         if (!agent->combiner.expired()) {
@@ -369,7 +391,7 @@ friend class GlobalValue<self_type>;
     //     // non-pod, internal allocations should be released.
     //     for (butil::LinkNode<Agent>* node = _agents.head();
     //          node != _agents.end();) {
-    //         node->value()->reset(ElementTp(), NULL);
+    //         node->value()->reset(ElementTp(), nullptr);
     //         butil::LinkNode<Agent>* const saved_next = node->next();
     //         node->RemoveFromList();
     //         node = saved_next;

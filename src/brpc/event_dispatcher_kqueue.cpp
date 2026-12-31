@@ -95,23 +95,24 @@ int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
 }
 
 bool EventDispatcher::Running() const {
-    return !_stop  && _event_dispatcher_fd >= 0 && _tid != 0;
+    return !_stop.load(butil::memory_order_relaxed) &&
+           _event_dispatcher_fd >= 0 && _tid != 0;
 }
 
 void EventDispatcher::Stop() {
-    _stop = true;
+    _stop.store(true, butil::memory_order_relaxed);
 
     if (_event_dispatcher_fd >= 0) {
         struct kevent kqueue_event;
         EV_SET(&kqueue_event, _wakeup_fds[1], EVFILT_WRITE, EV_ADD | EV_ENABLE,
-                    0, 0, NULL);
-        kevent(_event_dispatcher_fd, &kqueue_event, 1, NULL, 0, NULL);
+                    0, 0, nullptr);
+        kevent(_event_dispatcher_fd, &kqueue_event, 1, nullptr, 0, nullptr);
     }
 }
 
 void EventDispatcher::Join() {
     if (_tid) {
-        bthread_join(_tid, NULL);
+        bthread_join(_tid, nullptr);
         _tid = 0;
     }
 }
@@ -127,13 +128,13 @@ int EventDispatcher::RegisterEvent(IOEventDataId event_data_id,
     //TODO(zhujiashun): add EV_EOF
     EV_SET(&evt, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_CLEAR,
            0, 0, (void*)event_data_id);
-    if (kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL) < 0) {
+    if (kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr) < 0) {
         return -1;
     }
     if (pollin) {
         EV_SET(&evt, fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR,
                0, 0, (void*)event_data_id);
-        if (kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL) < 0) {
+        if (kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr) < 0) {
             return -1;
         }
     }
@@ -143,14 +144,14 @@ int EventDispatcher::RegisterEvent(IOEventDataId event_data_id,
 int EventDispatcher::UnregisterEvent(IOEventDataId event_data_id,
                                      int fd, bool pollin) {
     struct kevent evt;
-    EV_SET(&evt, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    if (kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL) < 0) {
+    EV_SET(&evt, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    if (kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr) < 0) {
         return -1;
     }
     if (pollin) {
         EV_SET(&evt, fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR,
                0, 0, (void*)event_data_id);
-        return kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL);
+        return kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr);
     }
     return 0;
 }
@@ -163,7 +164,7 @@ int EventDispatcher::AddConsumer(IOEventDataId event_data_id, int fd) {
     struct kevent evt;
     EV_SET(&evt, fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR,
            0, 0, (void*)event_data_id);
-    return kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL);
+    return kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr);
 }
 
 int EventDispatcher::RemoveConsumer(int fd) {
@@ -178,26 +179,23 @@ int EventDispatcher::RemoveConsumer(int fd) {
     // kevent will keep returning events of the fd continuously, making
     // program abnormal.
     struct kevent evt;
-    EV_SET(&evt, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL);
-    EV_SET(&evt, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    kevent(_event_dispatcher_fd, &evt, 1, NULL, 0, NULL);
+    EV_SET(&evt, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr);
+    EV_SET(&evt, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    kevent(_event_dispatcher_fd, &evt, 1, nullptr, 0, nullptr);
     return 0;
 }
 
 void* EventDispatcher::RunThis(void* arg) {
     ((EventDispatcher*)arg)->Run();
-    return NULL;
+    return nullptr;
 }
 
 void EventDispatcher::Run() {
-    while (!_stop) {
+    while (!_stop.load(butil::memory_order_relaxed)) {
         struct kevent e[32];
-        int n = kevent(_event_dispatcher_fd, NULL, 0, e, ARRAY_SIZE(e), NULL);
-        if (_stop) {
-            // EV_SET/kevent should have some sort of memory fencing
-            // guaranteeing that we(after kevent) see _stop set before
-            // EV_SET
+        int n = kevent(_event_dispatcher_fd, nullptr, 0, e, ARRAY_SIZE(e), nullptr);
+        if (_stop.load(butil::memory_order_relaxed)) {
             break;
         }
         if (n < 0) {
@@ -210,20 +208,20 @@ void EventDispatcher::Run() {
         }
         for (int i = 0; i < n; ++i) {
             if ((e[i].flags & EV_ERROR) || e[i].filter == EVFILT_READ) {
-                int64_t start_ns = butil::cpuwide_time_ns();
+                int64_t start_us = butil::cpuwide_time_us();
                 // We don't care about the return value.
                 CallInputEventCallback((IOEventDataId)e[i].udata,
                                        e[i].filter, _thread_attr);
-                (*g_edisp_read_lantency) << (butil::cpuwide_time_ns() - start_ns);
+                (*g_edisp_read_lantency) << (butil::cpuwide_time_us() - start_us);
             }
         }
         for (int i = 0; i < n; ++i) {
             if ((e[i].flags & EV_ERROR) || e[i].filter == EVFILT_WRITE) {
-                int64_t start_ns = butil::cpuwide_time_ns();
+                int64_t start_us = butil::cpuwide_time_us();
                 // We don't care about the return value.
                 CallOutputEventCallback((IOEventDataId)e[i].udata,
                                         e[i].filter, _thread_attr);
-                (*g_edisp_write_lantency) << (butil::cpuwide_time_ns() - start_ns);
+                (*g_edisp_write_lantency) << (butil::cpuwide_time_us() - start_us);
             }
         }
     }

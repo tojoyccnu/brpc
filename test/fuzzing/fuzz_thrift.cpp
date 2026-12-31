@@ -16,6 +16,7 @@
 // under the License.
 
 #include "brpc/policy/thrift_protocol.h"
+#include "brpc/input_message_base.h"
 
 #define kMinInputLength 5
 #define kMaxInputLength 4096
@@ -24,13 +25,17 @@ extern "C" int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < kMinInputLength || size > kMaxInputLength){
-        return 1;
+        return 0;
     }
 
     std::string input(reinterpret_cast<const char*>(data), size);
     butil::IOBuf buf;
     buf.append(input);
 
-    brpc::policy::ParseThriftMessage(&buf, NULL, false, NULL);
+    brpc::ParseResult result =
+        brpc::policy::ParseThriftMessage(&buf, nullptr, false, nullptr);
+    if (result.is_ok()) {
+        result.message()->Destroy();
+    }
     return 0;
 }

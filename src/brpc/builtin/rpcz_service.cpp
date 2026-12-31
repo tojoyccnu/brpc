@@ -188,21 +188,6 @@ static void PrintAnnotations(
     SpanInfoExtractor** extractors, int num_extr, const RpczSpan* span) {
     int64_t anno_time;
     std::string a;
-    const char* span_type_str = "Span";
-    if (span) {
-        switch (span->type()) {
-        case SPAN_TYPE_SERVER:
-            span_type_str = "ServerSpan";
-            break;
-        case SPAN_TYPE_CLIENT:
-            span_type_str = "ClientSpan";
-            break;
-        case SPAN_TYPE_BTHREAD:
-            span_type_str = "BthreadSpan";
-            break;
-        }
-    }
-
     // TODO: Going through all extractors is not strictly correct because 
     // later extractors may have earlier annotations.
     for (int i = 0; i < num_extr; ++i) {
@@ -334,7 +319,7 @@ static void PrintClientSpan(
 static void PrintClientSpan(std::ostream& os,const RpczSpan& span,
                             bool use_html) {
     int64_t last_time = span.start_send_real_us();
-    PrintClientSpan(os, span, &last_time, NULL, use_html);
+    PrintClientSpan(os, span, &last_time, nullptr, use_html);
 }
 
 static void PrintBthreadSpan(std::ostream& os, const RpczSpan& span, int64_t* last_time,
@@ -480,14 +465,14 @@ static int64_t ParseDateTime(const std::string& time_str) {
     struct tm timeinfo;
     int64_t microseconds = 999999;
     char* endptr = strptime(time_str.c_str(), "%Y/%m/%d-%H:%M:%S", &timeinfo);
-    if (endptr == NULL) {
+    if (endptr == nullptr) {
         time_t now;
         time(&now);
-        if (localtime_r(&now, &timeinfo) == NULL) {
+        if (localtime_r(&now, &timeinfo) == nullptr) {
             return -1;
         }
         endptr = strptime(time_str.c_str(), "%H:%M:%S", &timeinfo);
-        if (endptr == NULL) {
+        if (endptr == nullptr) {
             return -1;
         }
     } 
@@ -502,11 +487,11 @@ static int64_t ParseDateTime(const std::string& time_str) {
 }
 
 static bool ParseUint64(const std::string* str, uint64_t* val) {
-    if (NULL == str) {
+    if (nullptr == str) {
         return false;
     }
     const char* p = str->c_str();
-    char* endptr = NULL;
+    char* endptr = nullptr;
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
         *val = strtoull(p + 2, &endptr, 16);
         return (*endptr == '\0');
@@ -616,12 +601,13 @@ void RpczService::default_method(::google::protobuf::RpcController* cntl_base,
         const std::string* time_str =
             cntl->http_request().uri().GetQuery(TIME_STR);
         int64_t start_tm;
-        if (time_str == NULL) {
+        if (time_str == nullptr) {
             start_tm = butil::gettimeofday_us();
         } else {
             start_tm = ParseDateTime(*time_str);
             if (start_tm < 0) {
-                os << "Invalid " << TIME_STR << "=`" << time_str << '\''
+                os << "Invalid " << TIME_STR << "=`"
+                   << (use_html ? WebEscape(*time_str) : *time_str) << '\''
                    << (use_html ? "</body></html>" : "");
                 os.move_to(cntl->response_attachment());
                 return;

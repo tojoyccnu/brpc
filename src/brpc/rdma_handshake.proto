@@ -1,0 +1,86 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+syntax = "proto2";
+
+package brpc.rdma;
+
+option cc_generic_services = false;
+
+// RDMA handshake v3 message.
+// Carried in the body of every "RDM3" handshake packet:
+//
+//   [ "RDM3" 4B ][ pb_size 4B ][ RdmaHello protobuf bytes ]
+message RdmaHello {
+    // ---- v2-parity base fields (required) ----
+    // Listed first and in the same logical order as the v2 binary
+    // HelloMessage (minus hello_ver / impl_ver, which are subsumed by
+    // the wrapper magic "RDM3"). Keeping the same ordering simplifies
+    // side-by-side reasoning when debugging mixed v2/v3 traffic.
+    //
+    // Marked `required` because the handshake cannot proceed without
+    // any of these. ParseFromArray() will reject a missing field at
+    // the protobuf layer, so we don't need an extra has_xxx() check
+    // in RdmaHelloValid() for presence.
+    required uint32 block_size = 1;
+    required uint32 sq_size    = 2;
+    required uint32 rq_size    = 3;
+    required uint32 lid        = 4;
+    // Must be exactly 16 bytes (sizeof(ibv_gid)).
+    required bytes  gid        = 5;
+    required uint32 qp_num     = 6;
+
+    // ECE negotiation
+    // Optional: present only when both the local lib (rdma-core >= v35)
+    // and FLAGS_rdma_ece enable end-to-end ECE negotiation. When the
+    // field is absent the receiver falls back to no-ECE establishment.
+    //
+    // Semantics differ by sender role:
+    //   Client hello: carries the client's locally queried
+    //                   ECE capabilities.
+    //   Server hello: carries the REDUCED/negotiated ECE
+    //                   queried after the QP reached RTS.
+    optional RdmaEce ece = 7;
+
+    // MTU negotiation (v3 only).
+    // Optional: carries the sender's active MTU (IBV_MTU_256 .. IBV_MTU_4096).
+    // Absent on v2 peers and on older v3 peers that predate MTU negotiation.
+    // The receiver then falls back to IBV_MTU_1024.
+    //
+    // Semantics differ by sender role:
+    //   Client hello: the locally queried active MTU of the RDMA port.
+    //   Server hello: the minimum of the local and peer active MTUs.
+    optional uint32 mtu = 8;
+
+    // Profile 1: shared RQ/CQs, RNR retry and request/grant IMM semantics.
+    // `rq_size` must be zero so old v3 peers reject this profile.
+    // An absent profile retains the private-RQ incremental ACK protocol.
+    optional uint32 srq_protocol = 9;
+    // Receive-side virtual credit window, independent of physical SRQ depth.
+    optional uint32 fc_window = 10;
+
+    // Set to true only in a server reply that declines this RDMA handshake.
+    // Refusals keep the required fields zeroed for older clients.
+    optional bool declined = 11;
+}
+
+// Mirrors ibv_ece with uint32 fields vendor_id, options and comp_mask.
+message RdmaEce {
+    required uint32 vendor_id = 1;
+    required uint32 options   = 2;
+    required uint32 comp_mask = 3;
+}

@@ -41,14 +41,14 @@ namespace brpc {
 
 // Callback for creating a new bthread span when creating a new bthread.
 // This is called by bthread layer when BTHREAD_INHERIT_SPAN flag is set.
-// Returns a heap-allocated weak_ptr<Span>* as void*, or NULL if span creation fails.
+// Returns a heap-allocated weak_ptr<Span>* as void*, or nullptr if span creation fails.
 void* CreateBthreadSpanAsVoid() {
     const int64_t received_us = butil::cpuwide_time_us();
     const int64_t base_realtime = butil::gettimeofday_us() - received_us;
     std::shared_ptr<Span> span = Span::CreateBthreadSpan("Bthread", base_realtime);
 
     if (!span) {
-        return NULL;
+        return nullptr;
     }
     return new std::weak_ptr<Span>(span);
 }
@@ -57,6 +57,12 @@ void DestroyRpczParentSpan(void* ptr) {
     if (ptr) {
         delete static_cast<std::weak_ptr<Span>*>(ptr);
     }
+}
+
+static void DestroyPthreadParentSpan(void* ptr) {
+    // Callbacks registered before this one may still look up the parent.
+    bthread::tls_bls().rpcz_parent_span = nullptr;
+    DestroyRpczParentSpan(ptr);
 }
 
 void EndBthreadSpan() {
@@ -69,30 +75,36 @@ void EndBthreadSpan() {
 }
 
 void SetTlsParentSpan(std::shared_ptr<Span> span) {
-    using namespace bthread;
-    LocalStorage ls = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls);
-    if (ls.rpcz_parent_span) {
-        *static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span) = span;
-    } else {
-        ls.rpcz_parent_span = new std::weak_ptr<Span>(span);
-        BAIDU_SET_VOLATILE_THREAD_LOCAL(tls_bls, ls);
+    auto parent = static_cast<std::weak_ptr<Span>*>(bthread::tls_bls().rpcz_parent_span);
+    if (parent != nullptr) {
+        *parent = span;
+        return;
     }
+
+    parent = new std::weak_ptr<Span>(span);
+    // TaskGroup::task_runner cleans up bthreads, including those on pthread stacks.
+    if (bthread_self() == INVALID_BTHREAD &&
+        butil::thread_atexit(DestroyPthreadParentSpan, parent) != 0) {
+        delete parent;
+        return;
+    }
+    bthread::tls_bls().rpcz_parent_span = parent;
 }
 
 std::shared_ptr<Span> GetTlsParentSpan() {
     using namespace bthread;
-    LocalStorage ls = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls);
+    LocalStorage ls = tls_bls();
     if (!ls.rpcz_parent_span) {
         return nullptr;
     }
 
-    auto* weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
+    auto weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
     return weak_ptr->lock();
 }
 
 void ClearTlsParentSpan() {
     using namespace bthread;
-    LocalStorage ls = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls);
+    LocalStorage ls = tls_bls();
     if (ls.rpcz_parent_span) {
         static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span)->reset();
     }
@@ -100,18 +112,18 @@ void ClearTlsParentSpan() {
 
 bool HasTlsParentSpan() {
     using namespace bthread;
-    LocalStorage ls = BAIDU_GET_VOLATILE_THREAD_LOCAL(tls_bls);
+    LocalStorage ls = tls_bls();
     if (!ls.rpcz_parent_span) {
         return false;
     }
 
-    auto* weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
+    auto weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
     return !weak_ptr->expired();
 }
 
 
 void SpanDeleter::operator()(Span* r) const {
-    if (r == NULL) {
+    if (r == nullptr) {
         return;
     }
 
@@ -154,8 +166,8 @@ struct IdGen {
     butil::FastRandSeed seed;
 };
 
-static __thread IdGen tls_trace_id_gen = { false, 0, 0, { { 0, 0 } } };
-static __thread IdGen tls_span_id_gen = { false, 0, 0, { { 0, 0 } } };
+static BUTIL_THREAD_LOCAL(IdGen, tls_trace_id_gen, { false, 0, 0, { { 0, 0 } } });
+static BUTIL_THREAD_LOCAL(IdGen, tls_span_id_gen, { false, 0, 0, { { 0, 0 } } });
 
 inline uint64_t UpdateTLSRandom64(IdGen* g) {
     if (!g->init) {
@@ -169,7 +181,7 @@ inline uint64_t UpdateTLSRandom64(IdGen* g) {
 
 inline uint64_t GenerateSpanId() {
     // 0 is an invalid Id
-    IdGen* g = &tls_span_id_gen;
+    IdGen* g = &tls_span_id_gen();
     if (g->seq == 0) {
         UpdateTLSRandom64(g);
         g->seq = 1;
@@ -179,7 +191,7 @@ inline uint64_t GenerateSpanId() {
 
 inline uint64_t GenerateTraceId() {
     // 0 is an invalid Id
-    IdGen* g = &tls_trace_id_gen;
+    IdGen* g = &tls_trace_id_gen();
     if (g->seq == 0) {
         UpdateTLSRandom64(g);
         g->seq = 1;
@@ -202,10 +214,11 @@ Span::~Span() {
 std::shared_ptr<Span> Span::CreateClientSpan(const std::string& full_method_name,
                                              int64_t base_real_us) {
     Span* span_raw = butil::get_object<Span>(Forbidden());
-    if (__builtin_expect(span_raw == NULL, 0)) {
+    if (__builtin_expect(span_raw == nullptr, 0)) {
         return nullptr;
     }
     std::shared_ptr<Span> span(span_raw, SpanDeleter());
+    span->_submitted.store(false, butil::memory_order_relaxed);
     span->_log_id = 0;
     span->_base_cid = INVALID_BTHREAD_ID;
     span->_ending_cid = INVALID_BTHREAD_ID;  // Client Span uses ending_cid
@@ -244,10 +257,11 @@ std::shared_ptr<Span> Span::CreateBthreadSpan(const std::string& full_method_nam
                                               int64_t base_real_us) {
     std::shared_ptr<Span> parent = Span::tls_parent();
     Span* span_raw = butil::get_object<Span>(Forbidden());
-    if (__builtin_expect(span_raw == NULL, 0)) {
+    if (__builtin_expect(span_raw == nullptr, 0)) {
         return nullptr;
     }
     std::shared_ptr<Span> span(span_raw, SpanDeleter());
+    span->_submitted.store(false, butil::memory_order_relaxed);
     span->_log_id = 0;
     span->_base_cid = INVALID_BTHREAD_ID;
     span->_ending_tid = INVALID_BTHREAD;  // Bthread Span uses ending_tid
@@ -294,10 +308,11 @@ std::shared_ptr<Span> Span::CreateServerSpan(
     uint64_t trace_id, uint64_t span_id, uint64_t parent_span_id,
     int64_t base_real_us) {
     Span* span_raw = butil::get_object<Span>(Forbidden());
-    if (__builtin_expect(span_raw == NULL, 0)) {
+    if (__builtin_expect(span_raw == nullptr, 0)) {
         return nullptr;
     }
     std::shared_ptr<Span> span(span_raw, SpanDeleter());
+    span->_submitted.store(false, butil::memory_order_relaxed);
     span->_trace_id = (trace_id ? trace_id : GenerateTraceId());
     span->_span_id = (span_id ? span_id : GenerateSpanId());
     span->_parent_span_id = parent_span_id;
@@ -335,7 +350,9 @@ void Span::ResetServerSpanName(const std::string& full_method_name) {
 }
 
 void Span::submit(int64_t cpuwide_us) {
-    // Note: this method is not called for client-side spans.
+    // Called for server spans and root client spans (those without a local
+    // parent). Child client spans are serialized under their parent via
+    // _client_list instead.
     EndAsParent();
     // If memory allocation fails, the server span will not be submitted for persistence.
     // The server span will be destroyed later when its shared_ptr refcount drops to zero
@@ -414,7 +431,7 @@ SpanInfoExtractor::SpanInfoExtractor(const char* info)
 
 bool SpanInfoExtractor::PopAnnotation(
     int64_t before_this_time, int64_t* time, std::string* annotation) {
-    for (; _sp != NULL; ++_sp) {
+    for (; _sp != nullptr; ++_sp) {
         butil::StringSplitter sp_time(_sp.field(), _sp.field() + _sp.length(), ' ');
         if (sp_time) {
             char* endptr;
@@ -468,7 +485,7 @@ public:
     std::string id_db_name;
     std::string time_db_name;
 
-    SpanDB() : id_db(NULL), time_db(NULL) { }
+    SpanDB() : id_db(nullptr), time_db(nullptr) { }
     static SpanDB* Open();
     leveldb::Status Index(std::shared_ptr<const Span> span, std::string* value_buf);
     leveldb::Status RemoveSpansBefore(int64_t tm);
@@ -482,7 +499,7 @@ private:
     }
 
     ~SpanDB() {
-        if (id_db == NULL && time_db == NULL) {
+        if (id_db == nullptr && time_db == nullptr) {
             return;
         }
         delete id_db;
@@ -501,10 +518,17 @@ static int64_t g_last_delete_tm = 0;
 
 // Following variables are monitored by builtin services, thus non-static.
 static pthread_mutex_t g_span_db_mutex = PTHREAD_MUTEX_INITIALIZER;
+// The collector already dumps samples on a single thread. This mutex also
+// serializes persistence with shutdown and is intentionally never destroyed,
+// so collector callbacks can still acquire it after the exit guard has run.
+static pthread_mutex_t g_span_dump_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_span_ending = false;  // don't open span again if this var is true.
 // Can't use intrusive_ptr which has ctor/dtor issues.
-static SpanDB* g_span_db = NULL;
-bool has_span_db() { return !!g_span_db; }
+static SpanDB* g_span_db = nullptr;
+bool has_span_db() {
+    BAIDU_SCOPED_LOCK(g_span_db_mutex);
+    return g_span_db != nullptr;
+}
 bvar::CollectorSpeedLimit g_span_sl = BVAR_COLLECTOR_SPEED_LIMIT_INITIALIZER;
 static bvar::DisplaySamplingRatio s_display_sampling_ratio(
     "rpcz_sampling_ratio", &g_span_sl);
@@ -528,7 +552,7 @@ public:
         std::sort(list.begin(), list.end(), SpanEarlier());
     }
 };
-static SpanPreprocessor* g_span_prep = NULL;
+static SpanPreprocessor* g_span_prep = nullptr;
 
 bvar::CollectorSpeedLimit* Span::speed_limit() {
     return &g_span_sl;
@@ -538,10 +562,15 @@ bvar::CollectorPreprocessor* Span::preprocessor() {
     return g_span_prep;
 }
 
-static void ResetSpanDB(SpanDB* db) {
-    SpanDB* old_db = NULL;
+static bool ResetSpanDB(SpanDB* db) {
+    SpanDB* old_db = nullptr;
     {
         BAIDU_SCOPED_LOCK(g_span_db_mutex);
+        // Opening a DB can overlap with StopSpanIndexing(). Never publish it
+        // after shutdown has started.
+        if (db != nullptr && g_span_ending) {
+            return false;
+        }
         old_db = g_span_db;
         g_span_db = db;
         if (g_span_db) {
@@ -551,15 +580,32 @@ static void ResetSpanDB(SpanDB* db) {
     if (old_db) {
         old_db->RemoveRefManually();
     }
+    return true;
 }
 
-static void RemoveSpanDB() {
-    g_span_ending = true;
-    ResetSpanDB(NULL);
+void StopSpanIndexing() {
+    // Reject new dumps before waiting for the current one. Do not hold the DB
+    // mutex while acquiring the dump mutex: the dumper also needs the DB mutex.
+    {
+        BAIDU_SCOPED_LOCK(g_span_db_mutex);
+        g_span_ending = true;
+    }
+    BAIDU_SCOPED_LOCK(g_span_dump_mutex);
+    ResetSpanDB(nullptr);
 }
+
+// Defined after the flags in this translation unit so this destructor runs
+// before their destructors. Registering cleanup lazily in StartSpanIndexing is
+// too late when the first dump starts during process exit.
+struct SpanIndexingExitGuard {
+    ~SpanIndexingExitGuard() { StopSpanIndexing(); }
+};
+// No explicit reference is needed: the compiler registers its destructor for
+// normal process exit (e.g. via __cxa_atexit). When this translation unit is
+// linked in, optimization must preserve the StopSpanIndexing() side effects.
+static SpanIndexingExitGuard g_span_indexing_exit_guard;
 
 static void StartSpanIndexing() {
-    atexit(RemoveSpanDB);
     g_span_prep = new SpanPreprocessor;
     started_span_indexing = true;
 }
@@ -573,7 +619,7 @@ static int StartIndexingIfNeeded() {
 
 inline int GetSpanDB(butil::intrusive_ptr<SpanDB>* db) {
     BAIDU_SCOPED_LOCK(g_span_db_mutex);
-    if (g_span_db != NULL) {
+    if (g_span_db != nullptr) {
         *db = g_span_db;
         return 0;
     }
@@ -581,12 +627,10 @@ inline int GetSpanDB(butil::intrusive_ptr<SpanDB>* db) {
 }
 
 void Span::Submit(std::shared_ptr<Span> span, int64_t cpuwide_time_us) {
-    // Only submit spans without a local parent (i.e., server spans).
-    // Server spans hold shared_ptr references to their child spans (via _client_list),
-    // ensuring child spans remain alive until the server span is submitted and dumped.
-    // Client spans are not submitted here because their lifetime is managed by their
-    // parent server span.
-    if (span->local_parent().expired()) {
+    // Submit root spans without a local parent. Server spans and root client
+    // spans are submitted independently; child client spans with a live local
+    // parent are serialized under the parent to avoid duplicate submissions.
+    if (span->local_parent().expired() && span->try_mark_submitted()) {
         span->submit(cpuwide_time_us);
     }
 }
@@ -658,14 +702,14 @@ SpanDB* SpanDB::Open() {
     if (!butil::CreateDirectoryAndGetError(dir, &error)) {
         LOG(ERROR) << "Fail to create directory=`" << dir.value() << ", "
                    << error;
-        return NULL;
+        return nullptr;
     }
 
     local.id_db_name.append("/id.db");
     st = leveldb::DB::Open(options, local.id_db_name.c_str(), &local.id_db);
     if (!st.ok()) {
         LOG(ERROR) << "Fail to open id_db: " << st.ToString();
-        return NULL;
+        return nullptr;
     }
 
     local.time_db_name.append(FLAGS_rpcz_database_dir);
@@ -674,12 +718,9 @@ SpanDB* SpanDB::Open() {
     st = leveldb::DB::Open(options, local.time_db_name.c_str(), &local.time_db);
     if (!st.ok()) {
         LOG(ERROR) << "Fail to open time_db: " << st.ToString();
-        return NULL;
+        return nullptr;
     }
-    SpanDB* db = new (std::nothrow) SpanDB;
-    if (NULL == db) {
-        return NULL;
-    }
+    SpanDB* db = new SpanDB;
     LOG(INFO) << "Opened " << local.id_db_name << " and "
                << local.time_db_name;
     Swap(local, *db);
@@ -787,7 +828,8 @@ leveldb::Status SpanDB::Index(std::shared_ptr<const Span> span, std::string* val
     // be modified by other threads, which could lead to inconsistent data when
     // serializing to database.
     for (auto it = all_child_spans.rbegin(); it != all_child_spans.rend(); ++it) {
-        if (*it && it->get() != span.get() && !(*it)->is_active()) {
+        if (*it && it->get() != span.get() && !(*it)->is_active() &&
+            (*it)->try_mark_submitted()) {
             RpczSpan* child_proto = value_proto.add_client_spans();
             Span2Proto((*it).get(), child_proto);
         }
@@ -803,7 +845,7 @@ leveldb::Status SpanDB::Index(std::shared_ptr<const Span> span, std::string* val
 
 // NOTE: may take more than 100ms
 leveldb::Status SpanDB::RemoveSpansBefore(int64_t tm) {
-    if (id_db == NULL || time_db == NULL) {
+    if (id_db == nullptr || time_db == nullptr) {
         return leveldb::Status::InvalidArgument(leveldb::Slice("NULL param"));
     }
     leveldb::Status rc;
@@ -846,29 +888,38 @@ leveldb::Status SpanDB::RemoveSpansBefore(int64_t tm) {
 
 // Write span into leveldb.
 void Span::dump_to_db() {
+    // This must outlive all locals, including the local DB reference: shutdown
+    // must wait for both persistence and any resulting DB destruction.
+    BAIDU_SCOPED_LOCK(g_span_dump_mutex);
+    {
+        BAIDU_SCOPED_LOCK(g_span_db_mutex);
+        if (g_span_ending) {
+            return;
+        }
+    }
     StartIndexingIfNeeded();
 
     std::string value_buf;
 
     butil::intrusive_ptr<SpanDB> db;
     if (GetSpanDB(&db) != 0) {
-        if (g_span_ending) {
-            return;
-        }
-        SpanDB* db2 = SpanDB::Open();
-        if (db2 == NULL) {
+        // Own the DB before publishing it. If shutdown started during Open(),
+        // the rejected DB is released before we leave the dump mutex.
+        db.reset(SpanDB::Open());
+        if (!db) {
             LOG(WARNING) << "Fail to open SpanDB";
             return;
         }
-        ResetSpanDB(db2);
-        db.reset(db2);
+        if (!ResetSpanDB(db.get())) {
+            return;
+        }
     }
 
     leveldb::Status st = db->Index(shared_from_this(), &value_buf);
     if (!st.ok()) {
         LOG(WARNING) << st.ToString();
         if (st.IsNotFound() || st.IsIOError() || st.IsCorruption()) {
-            ResetSpanDB(NULL);
+            ResetSpanDB(nullptr);
             return;
         }
     }
@@ -882,7 +933,7 @@ void Span::dump_to_db() {
         if (!st.ok()) {
             LOG(ERROR) << st.ToString();
             if (st.IsNotFound() || st.IsIOError() || st.IsCorruption()) {
-                ResetSpanDB(NULL);
+                ResetSpanDB(nullptr);
                 return;
             }
         }
@@ -920,7 +971,7 @@ bvar::CollectorSpeedLimit* SpanContainer::speed_limit() {
     if (_span) {
         return _span->speed_limit();
     }
-    return NULL;
+    return nullptr;
 }
 
 // =====================================
@@ -1003,7 +1054,7 @@ void ListSpans(int64_t starting_realtime, size_t max_scan,
         }
         brief.Clear();
         if (brief.ParseFromArray(it->value().data(), it->value().size())) {
-            if (NULL == filter || filter->Keep(brief)) {
+            if (nullptr == filter || filter->Keep(brief)) {
                 out->push_back(brief);
             }
             // We increase the count no matter filter passed or not to avoid
@@ -1022,7 +1073,7 @@ void DescribeSpanDB(std::ostream& os) {
         return;
     }
 
-    if (db->id_db != NULL) {
+    if (db->id_db != nullptr) {
         std::string val;
         if (db->id_db->GetProperty(leveldb::Slice("leveldb.stats"), &val)) {
             os << "[ " << db->id_db_name << " ]\n" << val;
@@ -1032,7 +1083,7 @@ void DescribeSpanDB(std::ostream& os) {
         }
     }
     os << '\n';
-    if (db->time_db != NULL) {
+    if (db->time_db != nullptr) {
         std::string val;
         if (db->time_db->GetProperty(leveldb::Slice("leveldb.stats"), &val)) {
             os << "[ " << db->time_db_name << " ]\n" << val;

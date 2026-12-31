@@ -151,20 +151,41 @@ extern int bthread_getattr(bthread_t bt, bthread_attr_t* attr);
 // Functions for scheduling control.
 // ---------------------------------------------
 
-// Get number of worker pthreads
+// We distinguish normal, reserved, and total concurrency.
+// Total concurrency is normal + reserved. The configuration below controls only
+// normal concurrency.
+// `bthread_add_reserved_concurrency_by_tag()` adds reservations.
+// The bvar `bthread_worker_count` reports the running total.
+//
+// Get the configured normal concurrency. When `-bthread_min_concurrency` is
+// positive, normal workers grow lazily and their current count may be lower.
 extern int bthread_getconcurrency(void);
 
-// Set number of worker pthreads to `num'. After a successful call,
-// bthread_getconcurrency() shall return new set number, but workers may
-// take some time to quit or create.
-// NOTE: currently concurrency cannot be reduced after any bthread created.
+// Set normal concurrency to `num`. Existing normal workers cannot be removed.
+// With `-bthread_min_concurrency > 0`, the unused part of the limit can be
+// reduced as long as `num` is at least both the configured minimum and the
+// current number of normal workers.
 extern int bthread_setconcurrency(int num);
 
-// Get number of worker pthreads by tag
+// Get the current normal concurrency of `tag`.
 extern int bthread_getconcurrency_by_tag(bthread_tag_t tag);
 
-// Set number of worker pthreads to `num' for specified tag
+// Set normal concurrency to `num` for `tag`.
 extern int bthread_setconcurrency_by_tag(int num, bthread_tag_t tag);
+
+// Add `num` extra reserved worker pthreads of `tag`.
+//
+// Each successful call increases the reserved concurrency of `tag` by `num`.
+// These workers join the shared scheduler pool to compensate for capacity
+// lost when long-lived bthreads block in system calls such as
+// `epoll_wait(..., -1)`.
+//
+// Call this before starting the blocking bthreads. Reserve one extra worker
+// for each, as reservations accumulate and cannot be released.
+// Returns 0 on success, error code otherwise. Exceeding the reserved limit
+// returns `EINVAL` without adding workers. Thread creation failure may leave a
+// partial reservation and returns `EPERM`.
+extern int bthread_add_reserved_concurrency_by_tag(int num, bthread_tag_t tag);
 
 // Yield processor to another bthread. 
 // Notice that current implementation is not fair, which means that 
@@ -180,9 +201,9 @@ extern int bthread_usleep(uint64_t microseconds);
 // ---------------------------------------------
 
 // Initialize `mutex' using attributes in `mutex_attr', or use the
-// default values if later is NULL.
+// default values if later is nullptr.
 // NOTE: mutexattr is not used in current mutex implementation. User shall
-//       always pass a NULL attribute.
+//       always pass a nullptr attribute.
 extern int bthread_mutex_init(bthread_mutex_t* __restrict mutex,
                               const bthread_mutexattr_t* __restrict attr);
 
@@ -214,9 +235,9 @@ extern int bthread_mutexattr_destroy(bthread_mutexattr_t* attr);
 // -----------------------------------------------
 
 // Initialize condition variable `cond' using attributes `cond_attr', or use
-// the default values if later is NULL.
+// the default values if later is nullptr.
 // NOTE: cond_attr is not used in current condition implementation. User shall
-//       always pass a NULL attribute.
+//       always pass a nullptr attribute.
 extern int bthread_cond_init(bthread_cond_t* __restrict cond,
                              const bthread_condattr_t* __restrict cond_attr);
 
@@ -248,7 +269,8 @@ extern int bthread_cond_timedwait(
 // -------------------------------------------
 
 // Initialize read-write lock `rwlock' using attributes `attr', or use
-// the default values if later is NULL.
+// the default values if later is nullptr.
+// NOTE: attr is not used in the current implementation.
 extern int bthread_rwlock_init(bthread_rwlock_t* __restrict rwlock,
                                const bthread_rwlockattr_t* __restrict attr);
 
@@ -281,20 +303,20 @@ extern int bthread_rwlock_unlock(bthread_rwlock_t* rwlock);
 // ---------------------------------------------------
 // Functions for handling read-write lock attributes.
 // ---------------------------------------------------
+// TODO: Implement these APIs. bthread_rwlock_init() currently ignores attr.
 
 // Initialize attribute object `attr' with default values.
-extern int bthread_rwlockattr_init(bthread_rwlockattr_t* attr);
+// extern int bthread_rwlockattr_init(bthread_rwlockattr_t* attr);
 
 // Destroy attribute object `attr'.
-extern int bthread_rwlockattr_destroy(bthread_rwlockattr_t* attr);
+// extern int bthread_rwlockattr_destroy(bthread_rwlockattr_t* attr);
 
 // Return current setting of reader/writer preference.
-extern int bthread_rwlockattr_getkind_np(const bthread_rwlockattr_t* attr,
-                                         int* pref);
+// extern int bthread_rwlockattr_getkind_np(const bthread_rwlockattr_t* attr,
+//                                          int* pref);
 
 // Set reader/write preference.
-extern int bthread_rwlockattr_setkind_np(bthread_rwlockattr_t* attr,
-                                         int pref);
+// extern int bthread_rwlockattr_setkind_np(bthread_rwlockattr_t* attr, int pref);
 
 // -------------------------------------------
 // Functions for handling semaphore.
@@ -343,18 +365,18 @@ extern int bthread_sem_post(bthread_sem_t* sem);
 // Return 0 on success, errno otherwise.
 extern int bthread_sem_post_n(bthread_sem_t* sem, size_t n);
 
-
 // ----------------------------------------------------------------------
 // Functions for handling barrier which is a new feature in 1003.1j-2000.
 // ----------------------------------------------------------------------
+// TODO: Implement bthread barrier.
 
-extern int bthread_barrier_init(bthread_barrier_t* __restrict barrier,
-                                const bthread_barrierattr_t* __restrict attr,
-                                unsigned count);
+// extern int bthread_barrier_init(bthread_barrier_t* __restrict barrier,
+//                                 const bthread_barrierattr_t* __restrict attr,
+//                                 unsigned count);
 
-extern int bthread_barrier_destroy(bthread_barrier_t* barrier);
+// extern int bthread_barrier_destroy(bthread_barrier_t* barrier);
 
-extern int bthread_barrier_wait(bthread_barrier_t* barrier);
+// extern int bthread_barrier_wait(bthread_barrier_t* barrier);
 
 // ---------------------------------------------------------------------
 // Functions for handling thread-specific data. 
@@ -364,9 +386,9 @@ extern int bthread_barrier_wait(bthread_barrier_t* barrier);
 
 // Create a key value identifying a slot in a thread-specific data area.
 // Each thread maintains a distinct thread-specific data area.
-// `destructor', if non-NULL, is called with the value associated to that key
+// `destructor', if non-nullptr, is called with the value associated to that key
 // when the key is destroyed. `destructor' is not called if the value
-// associated is NULL when the key is destroyed.
+// associated is nullptr when the key is destroyed.
 // Returns 0 on success, error code otherwise.
 extern int bthread_key_create(bthread_key_t* key,
                               void (*destructor)(void* data));
@@ -395,8 +417,8 @@ extern int bthread_key_delete(bthread_key_t key);
 extern int bthread_setspecific(bthread_key_t key, void* data);
 
 // Return current value of the thread-specific slot identified by `key'.
-// If bthread_setspecific() had not been called in the thread, return NULL.
-// If the key is invalid or deleted, return NULL.
+// If bthread_setspecific() had not been called in the thread, return nullptr.
+// If the key is invalid or deleted, return nullptr.
 extern void* bthread_getspecific(bthread_key_t key);
 
 // Return current bthread tag
@@ -442,12 +464,12 @@ typedef void (*bthread_end_span_fn)(void);
 // Parameters:
 //   create_fn  - Called when creating a bthread with BTHREAD_INHERIT_SPAN flag.
 //                Should return a heap-allocated span context (e.g., weak_ptr<Span>*).
-//                Returns NULL if span creation is disabled or fails.
+//                Returns nullptr if span creation is disabled or fails.
 //   destroy_fn - Called to destroy the span context when bthread exits or cleans up.
 //                Receives the pointer returned by create_fn.
 //   end_fn     - Called when bthread ends to finalize the span (e.g., set end time).
 //
-// All three callbacks must be provided together, or all NULL to disable span tracking.
+// All three callbacks must be provided together, or all nullptr to disable span tracking.
 // This function should only be called once during initialization.
 //
 // Returns:

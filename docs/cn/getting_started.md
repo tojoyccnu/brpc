@@ -105,9 +105,17 @@ cmake -B build && cmake --build build -j6
 
 **用cmake运行样例**
 
+先在仓库根目录安装 brpc。CMake 会直接安装头文件和库，不再在编译时将
+头文件暂存到 `output/include`。在配置阶段设置安装前缀，确保生成的
+pkg-config 元数据使用相同的前缀，再将此前缀传给样例：
+
 ```shell
+$ cmake -S . -B build -DCMAKE_INSTALL_PREFIX="$PWD/build/output"
+$ cmake --build build -j6
+$ cmake --install build
 $ cd example/echo_c++
-$ cmake -B build && cmake --build build -j4
+$ cmake -B build -DCMAKE_PREFIX_PATH="$PWD/../../build/output"
+$ cmake --build build -j4
 $ cd build
 $ ./echo_server &
 $ ./echo_client
@@ -120,6 +128,19 @@ $ ./echo_client
 ```shell
 $ mkdir build && cd build && cmake -DBUILD_UNIT_TESTS=ON .. && make && make test
 ```
+
+### 使用 Bazel 编译 brpc
+
+bRPC 也支持 Bazel 构建。`example/build_with_bazel_module` 下的 bzlmod 示例会基于本地
+bRPC 源码构建 server 和 client：
+
+```shell
+$ cd example/build_with_bazel_module
+$ bazel build //:echo_c++_server //:echo_c++_client
+```
+
+如果要把 bRPC 作为 Bazel 依赖使用，包括需要配置的 registry 和 `MODULE.bazel`，
+请参考 [Bazel 支持](bazel_support.md)。
 
 ## Fedora/CentOS
 
@@ -260,7 +281,7 @@ brew install gperftools
 
 如果你要运行测试，需安装gtest。先运行`brew install googletest`看看homebrew是否支持（老版本没有），没有的话请下载和编译googletest：
 ```shell
-git clone https://github.com/google/googletest -b release-1.10.0 && cd googletest/googletest && mkdir build && cd build && cmake -DCMAKE_CXX_FLAGS="-std=c++11" .. && make
+git clone https://github.com/google/googletest -b release-1.10.0 && cd googletest/googletest && mkdir build && cd build && cmake -DCMAKE_CXX_FLAGS="-std=c++14" .. && make
 ```
 在编译完成后，复制`include/`和`lib/`目录到`/usr/local/include`和`/usr/local/lib`目录中，以便于让所有应用都能使用gtest。
 
@@ -269,6 +290,42 @@ Monterey中openssl的安装位置可能不再位于`/usr/local/opt/openssl`，�
 
 * 先运行`brew link openssl --force`看看`/usr/local/opt/openssl`是否出现了
 * 没有的话可以自行设置软链：`sudo ln -s /opt/homebrew/Cellar/openssl@3/3.0.3 /usr/local/opt/openssl`。请注意此命令中openssl的目录可能随环境变化而变化，可通过`brew info openssl`查看。
+
+### 使用 CMake 编译 Debug 版 brpc
+
+Apple Silicon 可以使用 Homebrew 安装的依赖编译 Debug 版本：
+
+```shell
+cmake -S . -B build -G "Unix Makefiles" \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DDEBUG=ON \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+cmake --build build --parallel
+```
+
+该命令使用单配置的Unix Makefiles生成器，因此`CMAKE_BUILD_TYPE=Debug`会选择
+CMake的Debug构建配置。`DEBUG=ON`启用brpc的调试日志并保留断言。构建产物位于
+`build/output/`。
+
+如需为 clangd 等工具生成编译数据库，请在配置命令中添加以下可选项：
+
+```shell
+-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+```
+
+生成的编译数据库位于 `build/compile_commands.json`。
+
+如果 CMake 报错 `tapi error: malformed file`，请确认 Command Line Tools 与 Xcode
+版本一致，并选择当前安装的 Xcode：
+
+```shell
+sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+```
+
+如果问题仍然存在，请检查`xcrun --sdk macosx --show-sdk-path`返回的SDK路径是否有效。
 
 ### 使用config_brpc.sh编译brpc
 git克隆brpc，进入到项目目录然后运行：
@@ -324,13 +381,13 @@ $ docker run -it brpc:master /bin/bash
 
 # 支持的依赖
 
-## GCC: 4.8-11.2
+## GCC: 5.0-11.2
 
 **推荐 8.2 及以上版本。**
 
-默认启用 c++11，以去除对 boost 的依赖（比如 atomic）。
+默认启用 c++14，以去除对 boost 的依赖（比如 atomic）。
 
-理论支持 c++11 的编译器都应可以，但部分编译器版本对 c++11 的支持存在问题。目前 GCC 4.8 可支持编译的最高版本为 1.5.0。
+理论支持 c++14 的编译器都应可以，但部分编译器版本对 c++14 的支持存在问题。
 
 GCC7中over-aligned的问题暂时被禁止。
 
@@ -395,6 +452,13 @@ brpc会自动检测valgrind（然后注册bthread的栈）。不支持老版本�
 bRPC默认**不**链接 [libunwind](https://github.com/libunwind/libunwind)。用户需要追踪bthread功能则链接libunwind，可以给config_brpc.sh增加`--with-bthread-tracer`选项或者给cmake增加`-DWITH_BTHREAD_TRACER=ON`选项，如果是用 bazel 构建，请添加 `--define with_bthread_tracer=true` 选项。
 
 建议使用最新版本的libunwind。
+
+## FlatBuffers 2.0.0 及以上
+
+可选依赖，默认关闭。启用 [FlatBuffers RPC](flatbuffers.md) 时需要 C++17 及以上版本。
+构建时，bRPC 用与 FlatBuffers 头文件版本一致的 `flatc` 生成 FRPC 元数据。可通过 CMake 的
+`-DFLATC_EXECUTABLE` 或运行 `config_brpc.sh` 时的 `FLATC` 环境变量指定生成器。
+只有独立的服务生成器 `brpc_flatc` 需要链接 `libflatbuffers`。
 
 # 实例追踪
 

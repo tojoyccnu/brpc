@@ -41,6 +41,7 @@ DECLARE_int32(task_group_ntags);
 namespace bthread {
 
 class TaskGroup;
+struct CumulatedWithTagArgs;
 
 // Control all task groups
 class TaskControl {
@@ -54,8 +55,18 @@ public:
     TaskControl();
     ~TaskControl();
 
-    // Must be called before using. `nconcurrency' is # of worker pthreads.
-    int init(int nconcurrency);
+    // Check before allocating per-tag storage in the constructor.
+    static bool validate_startup_config(int initial_concurrency);
+
+    // All initial workers are normal workers. Only configuration errors
+    // detected before resource initialization may be retried.
+    int init(int initial_concurrency);
+
+    size_t tag_count() const { return _tagged_ngroup.size(); }
+
+    bool valid_tag(bthread_tag_t tag) const {
+        return tag >= BTHREAD_TAG_DEFAULT && static_cast<size_t>(tag) < tag_count();
+    }
     
     // Create a TaskGroup in this control.
     TaskGroup* create_group(bthread_tag_t tag);
@@ -69,12 +80,45 @@ public:
     // Stop and join worker threads in TaskControl.
     void stop_and_join();
     
-    // Get # of worker threads.
-    int concurrency() const 
-    { return _concurrency.load(butil::memory_order_acquire); }
+    // Get # of normal workers, excluding reservations. This is the current
+    // count, which may be below `-bthread_concurrency` during lazy growth.
+    int normal_concurrency() const {
+        return _normal_concurrency.load(butil::memory_order_acquire);
+    }
 
-    int concurrency(bthread_tag_t tag) const 
-    { return _tagged_ngroup[tag].load(butil::memory_order_acquire); }
+    int normal_concurrency(bthread_tag_t tag) const {
+        return _tagged_normal_concurrency[tag].load(butil::memory_order_acquire);
+    }
+
+    // Zero disables lazy growth. Only update under g_task_control_mutex.
+    int lazy_concurrency_limit() const {
+        return _lazy_concurrency_limit.load(butil::memory_order_relaxed);
+    }
+
+    void set_lazy_concurrency_limit(int limit) {
+        _lazy_concurrency_limit.store(limit, butil::memory_order_relaxed);
+    }
+
+    // Get # of extra workers reserved for blocking loops, such as event
+    // dispatchers and epoll threads. See `add_reserved_workers()`.
+    int reserved_concurrency() const {
+        return _reserved_concurrency.load(butil::memory_order_acquire);
+    }
+
+    int reserved_concurrency(bthread_tag_t tag) const {
+        return _tagged_reserved_concurrency[tag].load(
+                butil::memory_order_acquire);
+    }
+
+    // Get total # of worker threads (normal + reserved). Hold
+    // `g_task_control_mutex` when using this total to decide on worker growth.
+    int concurrency() const {
+        return normal_concurrency() + reserved_concurrency();
+    }
+
+    int concurrency(bthread_tag_t tag) const {
+        return normal_concurrency(tag) + reserved_concurrency(tag);
+    }
 
     void print_rq_sizes(std::ostream& os);
 
@@ -83,12 +127,24 @@ public:
     int64_t get_cumulated_switch_count();
     int64_t get_cumulated_signal_count();
 
-    // [Not thread safe] Add more worker threads.
-    // Return the number of workers actually added, which may be less than |num|
-    int add_workers(int num, bthread_tag_t tag);
+    // [Not thread safe] Add more worker threads under `g_task_control_mutex`.
+    // Count them as reserved when `reserved` is true, or normal otherwise.
+    // Normal and reserved workers have separate per-tag limits:
+    // `BTHREAD_MAX_CONCURRENCY` and `BTHREAD_MAX_RESERVED_CONCURRENCY`.
+    // Return the number of workers added, which may be less than `num`.
+    int add_workers(int num, bthread_tag_t tag, bool reserved);
+
+    // [Not thread safe] Add `num` worker threads of `tag` and mark them as
+    // reserved, so that they don't count towards the concurrency configured
+    // via `bthread_setconcurrency*()`. The accumulated reservation of a tag is
+    // limited to `BTHREAD_MAX_RESERVED_CONCURRENCY`.
+    // Return the number of workers added, which may be less than `num`.
+    int add_reserved_workers(int num, bthread_tag_t tag) {
+        return add_workers(num, tag, true);
+    }
 
     // Choose one TaskGroup (randomly right now).
-    // If this method is called after init(), it never returns NULL.
+    // After successful init(), a valid tag always has a group.
     TaskGroup* choose_one_group(bthread_tag_t tag);
 
     // Parse FLAGS_cpu_set into _tag_cpus.  Two formats are accepted:
@@ -114,7 +170,9 @@ public:
     std::vector<bthread_t> get_living_bthreads();
 
 private:
-    typedef std::array<TaskGroup*, BTHREAD_MAX_CONCURRENCY> TaggedGroups;
+    // Keep group storage stable for lock-free readers in `steal_task()`.
+    typedef std::array<TaskGroup*, BTHREAD_MAX_CONCURRENCY +
+                                  BTHREAD_MAX_RESERVED_CONCURRENCY> TaggedGroups;
     typedef std::array<ParkingLot, BTHREAD_MAX_PARKINGLOT> TaggedParkingLot;
     // Add/Remove a TaskGroup.
     // Returns 0 on success, -1 otherwise.
@@ -134,13 +192,15 @@ private:
     WorkStealingQueue<bthread_t>& ed_priority_queue(
             bthread_tag_t tag, int index) {
         return _ed_priority_queues[
-            tag * _ed_priority_queue_num_of_each_tag + index];
+            static_cast<size_t>(tag) * _ed_priority_queue_num_of_each_tag + index];
     }
 
     int init_ed_priority_queues();
 
     static void delete_task_group(void* arg);
 
+    // BTHREAD_TAG_INVALID distributes initial workers round-robin.
+    int start_workers(int num, bthread_tag_t tag, bool reserved);
     static void* worker_thread(void* task_control);
 
     template <typename F>
@@ -155,9 +215,18 @@ private:
     std::vector<TaggedGroups> _tagged_groups;
     butil::Mutex _modify_group_mutex;
 
-    butil::atomic<bool> _init;  // if not init, bvar will case coredump
+    bool _init_started{false};
+    butil::atomic<bool> _init;  // Allow bvar sampling after startup completes.
     bool _stop;
-    butil::atomic<int> _concurrency;
+    size_t _runqueue_capacity;
+    butil::atomic<int> _lazy_concurrency_limit{0};
+    // Independent normal and reserved counts, globally and per tag.
+    // After `init()`, only grow under `g_task_control_mutex`. Derive the total
+    // from these two counts instead of maintaining a third set of counters.
+    butil::atomic<int> _normal_concurrency;
+    std::vector<butil::atomic<int>> _tagged_normal_concurrency;
+    butil::atomic<int> _reserved_concurrency;
+    std::vector<butil::atomic<int>> _tagged_reserved_concurrency;
     std::vector<pthread_t> _workers;
     bvar::Adder<int64_t> _nworkers;
     butil::Mutex _pending_time_mutex;
@@ -171,10 +240,14 @@ private:
     bvar::PassiveStatus<std::string> _status;
     bvar::Adder<int64_t> _nbthreads;
 
-    std::vector<bvar::Adder<int64_t>*> _tagged_nworkers;
-    std::vector<bvar::PassiveStatus<double>*> _tagged_cumulated_worker_time;
-    std::vector<bvar::PerSecond<bvar::PassiveStatus<double>>*> _tagged_worker_usage_second;
-    std::vector<bvar::Adder<int64_t>*> _tagged_nbthreads;
+    std::vector<std::unique_ptr<bvar::Adder<int64_t>>> _tagged_nworkers;
+    std::vector<std::unique_ptr<CumulatedWithTagArgs>>
+        _tagged_cumulated_worker_time_args;
+    std::vector<std::unique_ptr<bvar::PassiveStatus<double>>>
+        _tagged_cumulated_worker_time;
+    std::vector<std::unique_ptr<bvar::PerSecond<bvar::PassiveStatus<double>>>>
+        _tagged_worker_usage_second;
+    std::vector<std::unique_ptr<bvar::Adder<int64_t>>> _tagged_nbthreads;
 
     bool _enable_priority_queue;
     int _ed_priority_queue_num_of_each_tag;

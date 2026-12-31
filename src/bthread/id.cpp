@@ -20,6 +20,7 @@
 // Date: Sun Aug  3 12:46:15 CST 2014
 
 #include <deque>
+#include "butil/atomicops.h"
 #include "butil/logging.h"
 #include "bthread/butex.h"                       // butex_*
 #include "bthread/mutex.h"
@@ -29,14 +30,19 @@
 
 namespace bthread {
 
+#if defined(UNIT_TEST)
+void (*g_bthread_id_join_before_wait_for_test)(void*) = nullptr;
+void* g_bthread_id_join_before_wait_arg_for_test = nullptr;
+#endif
+
 // This queue reduces the chance to allocate memory for deque
 template <typename T, int N>
 class SmallQueue {
 public:
-    SmallQueue() : _begin(0), _size(0), _full(NULL) {}
+    SmallQueue() : _begin(0), _size(0), _full(nullptr) {}
     
     void push(const T& val) {
-        if (_full != NULL && !_full->empty()) {
+        if (_full != nullptr && !_full->empty()) {
             _full->push_back(val);
         } else if (_size < N) {
             int tail = _begin + _size;
@@ -46,7 +52,7 @@ public:
             _c[tail] = val;
             ++_size;
         } else {
-            if (_full == NULL) {
+            if (_full == nullptr) {
                 _full = new std::deque<T>;
             }
             _full->push_back(val);
@@ -69,7 +75,7 @@ public:
         return false;
     }
     bool empty() const {
-        return _size == 0 && (_full == NULL || _full->empty());
+        return _size == 0 && (_full == nullptr || _full->empty());
     }
 
     size_t size() const {
@@ -86,7 +92,7 @@ public:
 
     ~SmallQueue() {
         delete _full;
-        _full = NULL;
+        _full = nullptr;
     }
     
 private:
@@ -104,8 +110,17 @@ struct PendingError {
     std::string error_text;
     const char *location;
 
-    PendingError() : id(INVALID_BTHREAD_ID), error_code(0), location(NULL) {}
+    PendingError() : id(INVALID_BTHREAD_ID), error_code(0), location(nullptr) {}
 };
+
+inline uint32_t load_butex(const butil::atomic<int>* butex) {
+    return static_cast<uint32_t>(butex->load(butil::memory_order_relaxed));
+}
+
+inline void store_butex(butil::atomic<int>* butex, uint32_t value,
+                       butil::memory_order order = butil::memory_order_relaxed) {
+    butex->store(static_cast<int>(value), order);
+}
 
 struct BAIDU_CACHELINE_ALIGNMENT Id {
     // first_ver ~ locked_ver - 1: unlocked versions
@@ -119,17 +134,17 @@ struct BAIDU_CACHELINE_ALIGNMENT Id {
     int (*on_error)(bthread_id_t, void*, int);
     int (*on_error2)(bthread_id_t, void*, int, const std::string&);
     const char *lock_location;
-    uint32_t* butex;
-    uint32_t* join_butex;
+    butil::atomic<int>* butex;
+    butil::atomic<int>* join_butex;
     SmallQueue<PendingError, 2> pending_q;
     
     Id() {
         // Although value of the butex(as version part of bthread_id_t)
         // does not matter, we set it to 0 to make program more deterministic.
-        butex = bthread::butex_create_checked<uint32_t>();
-        join_butex = bthread::butex_create_checked<uint32_t>();
-        *butex = 0;
-        *join_butex = 0;
+        butex = bthread::butex_create_checked<butil::atomic<int> >();
+        join_butex = bthread::butex_create_checked<butil::atomic<int> >();
+        store_butex(butex, 0);
+        store_butex(join_butex, 0);
     }
 
     ~Id() {
@@ -169,7 +184,7 @@ inline uint32_t get_version(bthread_id_t id) {
 
 inline bool id_exists_with_true_negatives(bthread_id_t id) {
     Id* const meta = address_resource(get_slot(id));
-    if (meta == NULL) {
+    if (meta == nullptr) {
         return false;
     }
     const uint32_t id_ver = bthread::get_version(id);
@@ -178,8 +193,8 @@ inline bool id_exists_with_true_negatives(bthread_id_t id) {
 // required by unittest
 uint32_t id_value(bthread_id_t id) {
     Id* const meta = address_resource(get_slot(id));
-    if (meta != NULL) {
-        return *meta->butex;
+    if (meta != nullptr) {
+        return load_butex(meta->butex);
     }
     return 0;  // valid version never be zero
 }
@@ -199,16 +214,16 @@ void id_status(bthread_id_t id, std::ostream &os) {
         return;
     }
     const uint32_t id_ver = bthread::get_version(id);
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     bool valid = true;
-    void* data = NULL;
-    int (*on_error)(bthread_id_t, void*, int) = NULL;
-    int (*on_error2)(bthread_id_t, void*, int, const std::string&) = NULL;
+    void* data = nullptr;
+    int (*on_error)(bthread_id_t, void*, int) = nullptr;
+    int (*on_error2)(bthread_id_t, void*, int, const std::string&) = nullptr;
     uint32_t first_ver = 0;
     uint32_t locked_ver = 0;
     uint32_t unlockable_ver = 0;
     uint32_t contended_ver = 0;
-    const char *lock_location = NULL;
+    const char *lock_location = nullptr;
     SmallQueue<PendingError, 2> pending_q;
     uint32_t butex_value = 0;
 
@@ -229,7 +244,7 @@ void id_status(bthread_id_t id, std::ostream &os) {
             meta->pending_q.push(front);
             pending_q.push(front);
         }
-        butex_value = *butex;
+        butex_value = load_butex(butex);
     } else {
         valid = false;
     }
@@ -314,7 +329,7 @@ private:
 };
 
 size_t get_sizes(const bthread_id_list_t* list, size_t* cnt, size_t n) {
-    if (list->impl == NULL) {
+    if (list->impl == nullptr) {
         return 0;
     }
     return static_cast<bthread::IdList*>(list->impl)->get_sizes(cnt, n);
@@ -333,16 +348,19 @@ static int id_create_impl(
         meta->on_error = on_error;
         meta->on_error2 = on_error2;
         CHECK(meta->pending_q.empty());
-        uint32_t* butex = meta->butex;
-        if (0 == *butex || *butex + ID_MAX_RANGE + 2 < *butex) {
+        butil::atomic<int>* butex = meta->butex;
+        uint32_t butex_value = load_butex(butex);
+        if (0 == butex_value ||
+            butex_value + ID_MAX_RANGE + 2 < butex_value) {
             // Skip 0 so that bthread_id_t is never 0
             // avoid overflow to make comparisons simpler.
-            *butex = 1;
+            store_butex(butex, 1);
+            butex_value = 1;
         }
-        *meta->join_butex = *butex;
-        meta->first_ver = *butex;
-        meta->locked_ver = *butex + 1;
-        *id = make_id(*butex, slot);
+        store_butex(meta->join_butex, butex_value);
+        meta->first_ver = butex_value;
+        meta->locked_ver = butex_value + 1;
+        *id = make_id(butex_value, slot);
         return 0;
     }
     return ENOMEM;
@@ -366,16 +384,19 @@ static int id_create_ranged_impl(
         meta->on_error = on_error;
         meta->on_error2 = on_error2;
         CHECK(meta->pending_q.empty());
-        uint32_t* butex = meta->butex;
-        if (0 == *butex || *butex + ID_MAX_RANGE + 2 < *butex) {
+        butil::atomic<int>* butex = meta->butex;
+        uint32_t butex_value = load_butex(butex);
+        if (0 == butex_value ||
+            butex_value + ID_MAX_RANGE + 2 < butex_value) {
             // Skip 0 so that bthread_id_t is never 0
             // avoid overflow to make comparisons simpler.
-            *butex = 1;
+            store_butex(butex, 1);
+            butex_value = 1;
         }
-        *meta->join_butex = *butex;
-        meta->first_ver = *butex;
-        meta->locked_ver = *butex + range;
-        *id = make_id(*butex, slot);
+        store_butex(meta->join_butex, butex_value);
+        meta->first_ver = butex_value;
+        meta->locked_ver = butex_value + range;
+        *id = make_id(butex_value, slot);
         return 0;
     }
     return ENOMEM;
@@ -390,7 +411,7 @@ int bthread_id_create(
     int (*on_error)(bthread_id_t, void*, int)) {
     return bthread::id_create_impl(
         id, data,
-        (on_error ? on_error : bthread::default_bthread_id_on_error), NULL);
+        (on_error ? on_error : bthread::default_bthread_id_on_error), nullptr);
 }
 
 int bthread_id_create_ranged(bthread_id_t* id, void* data,
@@ -399,7 +420,7 @@ int bthread_id_create_ranged(bthread_id_t* id, void* data,
     return bthread::id_create_ranged_impl(
         id, data, 
         (on_error ? on_error : bthread::default_bthread_id_on_error),
-        NULL, range);
+        nullptr, range);
 }
 
 int bthread_id_lock_and_reset_range_verbose(
@@ -409,11 +430,11 @@ int bthread_id_lock_and_reset_range_verbose(
         return EINVAL;
     }
     const uint32_t id_ver = bthread::get_version(id);
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     bool ever_contended = false;
     meta->mutex.lock();
     while (meta->has_version(id_ver)) {
-        if (*butex == meta->first_ver) {
+        if (bthread::load_butex(butex) == meta->first_ver) {
             // contended locker always wakes up the butex at unlock.
             meta->lock_location = location;
             if (range == 0) {
@@ -429,18 +450,19 @@ int bthread_id_lock_and_reset_range_verbose(
             } else {
                 meta->locked_ver = meta->first_ver + range;
             }
-            *butex = (ever_contended ? meta->contended_ver() : meta->locked_ver);
+            bthread::store_butex(butex, ever_contended ? meta->contended_ver()
+                                              : meta->locked_ver);
             meta->mutex.unlock();
             if (pdata) {
                 *pdata = meta->data;
             }
             return 0;
-        } else if (*butex != meta->unlockable_ver()) {
-            *butex = meta->contended_ver();
-            uint32_t expected_ver = *butex;
+        } else if (bthread::load_butex(butex) != meta->unlockable_ver()) {
+            const uint32_t expected_ver = meta->contended_ver();
+            bthread::store_butex(butex, expected_ver);
             meta->mutex.unlock();
             ever_contended = true;
-            if (bthread::butex_wait(butex, expected_ver, NULL) < 0 &&
+            if (bthread::butex_wait(butex, expected_ver, nullptr) < 0 &&
                 errno != EWOULDBLOCK && errno != EINTR) {
                 return errno;
             }
@@ -465,19 +487,21 @@ int bthread_id_about_to_destroy(bthread_id_t id) {
         return EINVAL;
     }
     const uint32_t id_ver = bthread::get_version(id);
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     meta->mutex.lock();
     if (!meta->has_version(id_ver)) {
         meta->mutex.unlock();
         return EINVAL;
     }
-    if (*butex == meta->first_ver) {
+    if (bthread::load_butex(butex) == meta->first_ver) {
         meta->mutex.unlock();
         LOG(FATAL) << "bthread_id=" << id.value << " is not locked!";
         return EPERM;
     }
-    const bool contended = (*butex == meta->contended_ver());
-    *butex = meta->unlockable_ver();
+    const bool contended =
+        (bthread::load_butex(butex) == meta->contended_ver());
+    bthread::store_butex(butex, meta->unlockable_ver(),
+                         butil::memory_order_release);
     meta->mutex.unlock();
     if (contended) {
         // wake up all waiting lockers.
@@ -491,20 +515,21 @@ int bthread_id_cancel(bthread_id_t id) {
     if (!meta) {
         return EINVAL;
     }
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     const uint32_t id_ver = bthread::get_version(id);
     meta->mutex.lock();
     if (!meta->has_version(id_ver)) {
         meta->mutex.unlock();
         return EINVAL;
     }
-    if (*butex != meta->first_ver) {
+    if (bthread::load_butex(butex) != meta->first_ver) {
         meta->mutex.unlock();
         return EPERM;
     }       
-    *butex = meta->end_ver();
-    meta->first_ver = *butex;
-    meta->locked_ver = *butex;
+    const uint32_t next_ver = meta->end_ver();
+    bthread::store_butex(butex, next_ver, butil::memory_order_release);
+    meta->first_ver = next_ver;
+    meta->locked_ver = next_ver;
     meta->mutex.unlock();
     return_resource(bthread::get_slot(id));
     return 0;
@@ -518,16 +543,22 @@ int bthread_id_join(bthread_id_t id) {
         return EINVAL;
     }
     const uint32_t id_ver = bthread::get_version(id);
-    uint32_t* join_butex = meta->join_butex;
+    butil::atomic<int>* join_butex = meta->join_butex;
     while (1) {
         meta->mutex.lock();
         const bool has_ver = meta->has_version(id_ver);
-        const uint32_t expected_ver = *join_butex;
+        const uint32_t expected_ver = bthread::load_butex(join_butex);
         meta->mutex.unlock();
         if (!has_ver) {
             break;
         }
-        if (bthread::butex_wait(join_butex, expected_ver, NULL) < 0 &&
+#if defined(UNIT_TEST)
+        if (bthread::g_bthread_id_join_before_wait_for_test != nullptr) {
+            bthread::g_bthread_id_join_before_wait_for_test(
+                bthread::g_bthread_id_join_before_wait_arg_for_test);
+        }
+#endif
+        if (bthread::butex_wait(join_butex, expected_ver, nullptr) < 0 &&
             errno != EWOULDBLOCK && errno != EINTR) {
             return errno;
         }
@@ -540,20 +571,20 @@ int bthread_id_trylock(bthread_id_t id, void** pdata) {
     if (!meta) {
         return EINVAL;
     }
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     const uint32_t id_ver = bthread::get_version(id);
     meta->mutex.lock();
     if (!meta->has_version(id_ver)) {
         meta->mutex.unlock();
         return EINVAL;
     }
-    if (*butex != meta->first_ver) {
+    if (bthread::load_butex(butex) != meta->first_ver) {
         meta->mutex.unlock();
         return EBUSY;
     }
-    *butex = meta->locked_ver;
+    bthread::store_butex(butex, meta->locked_ver);
     meta->mutex.unlock();
-    if (pdata != NULL) {
+    if (pdata != nullptr) {
         *pdata = meta->data;
     }
     return 0;
@@ -569,7 +600,7 @@ int bthread_id_unlock(bthread_id_t id) {
     if (!meta) {
         return EINVAL;
     }
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     // Release fence makes sure all changes made before signal visible to
     // woken-up waiters.
     const uint32_t id_ver = bthread::get_version(id);
@@ -579,7 +610,7 @@ int bthread_id_unlock(bthread_id_t id) {
         LOG(FATAL) << "Invalid bthread_id=" << id.value;
         return EINVAL;
     }
-    if (*butex == meta->first_ver) {
+    if (bthread::load_butex(butex) == meta->first_ver) {
         meta->mutex.unlock();
         LOG(FATAL) << "bthread_id=" << id.value << " is not locked!";
         return EPERM;
@@ -595,8 +626,10 @@ int bthread_id_unlock(bthread_id_t id) {
                                    front.error_text);
         }
     } else {
-        const bool contended = (*butex == meta->contended_ver());
-        *butex = meta->first_ver;
+        const bool contended =
+            (bthread::load_butex(butex) == meta->contended_ver());
+        bthread::store_butex(butex, meta->first_ver,
+                             butil::memory_order_release);
         meta->mutex.unlock();
         if (contended) {
             // We may wake up already-reused id, but that's OK.
@@ -611,8 +644,8 @@ int bthread_id_unlock_and_destroy(bthread_id_t id) {
     if (!meta) {
         return EINVAL;
     }
-    uint32_t* butex = meta->butex;
-    uint32_t* join_butex = meta->join_butex;
+    butil::atomic<int>* butex = meta->butex;
+    butil::atomic<int>* join_butex = meta->join_butex;
     const uint32_t id_ver = bthread::get_version(id);
     meta->mutex.lock();
     if (!meta->has_version(id_ver)) {
@@ -620,14 +653,14 @@ int bthread_id_unlock_and_destroy(bthread_id_t id) {
         LOG(FATAL) << "Invalid bthread_id=" << id.value;
         return EINVAL;
     }
-    if (*butex == meta->first_ver) {
+    if (bthread::load_butex(butex) == meta->first_ver) {
         meta->mutex.unlock();
         LOG(FATAL) << "bthread_id=" << id.value << " is not locked!";
         return EPERM;
     }
     const uint32_t next_ver = meta->end_ver();
-    *butex = next_ver;
-    *join_butex = next_ver;
+    bthread::store_butex(butex, next_ver, butil::memory_order_release);
+    bthread::store_butex(join_butex, next_ver, butil::memory_order_release);
     meta->first_ver = next_ver;
     meta->locked_ver = next_ver;
     meta->pending_q.clear();
@@ -642,7 +675,7 @@ int bthread_id_unlock_and_destroy(bthread_id_t id) {
 int bthread_id_list_init(bthread_id_list_t* list,
                          unsigned /*size*/,
                          unsigned /*conflict_size*/) {
-    list->impl = NULL;  // create on demand.
+    list->impl = nullptr;  // create on demand.
     // Set unused fields to zero as well.
     list->head = 0;
     list->size = 0;
@@ -653,15 +686,12 @@ int bthread_id_list_init(bthread_id_list_t* list,
 
 void bthread_id_list_destroy(bthread_id_list_t* list) {
     delete static_cast<bthread::IdList*>(list->impl);
-    list->impl = NULL;
+    list->impl = nullptr;
 }
 
 int bthread_id_list_add(bthread_id_list_t* list, bthread_id_t id) {
-    if (list->impl == NULL) {
-        list->impl = new (std::nothrow) bthread::IdList;
-        if (NULL == list->impl) {
-            return ENOMEM;
-        }
+    if (list->impl == nullptr) {
+        list->impl = new bthread::IdList;
     }
     return static_cast<bthread::IdList*>(list->impl)->add(id);
 }
@@ -693,7 +723,7 @@ int bthread_id_create2(
     bthread_id_t* id, void* data,
     int (*on_error)(bthread_id_t, void*, int, const std::string&)) {
     return bthread::id_create_impl(
-        id, data, NULL,
+        id, data, nullptr,
         (on_error ? on_error : bthread::default_bthread_id_on_error2));
 }
 
@@ -702,7 +732,7 @@ int bthread_id_create2_ranged(
     int (*on_error)(bthread_id_t, void*, int, const std::string&),
     int range) {
     return bthread::id_create_ranged_impl(
-        id, data, NULL,
+        id, data, nullptr,
         (on_error ? on_error : bthread::default_bthread_id_on_error2), range);
 }
 
@@ -714,14 +744,14 @@ int bthread_id_error2_verbose(bthread_id_t id, int error_code,
         return EINVAL;
     }
     const uint32_t id_ver = bthread::get_version(id);
-    uint32_t* butex = meta->butex;
+    butil::atomic<int>* butex = meta->butex;
     meta->mutex.lock();
     if (!meta->has_version(id_ver)) {
         meta->mutex.unlock();
         return EINVAL;
     }
-    if (*butex == meta->first_ver) {
-        *butex = meta->locked_ver;
+    if (bthread::load_butex(butex) == meta->first_ver) {
+        bthread::store_butex(butex, meta->locked_ver);
         meta->lock_location = location;
         meta->mutex.unlock();
         if (meta->on_error) {
@@ -744,7 +774,7 @@ int bthread_id_error2_verbose(bthread_id_t id, int error_code,
 int bthread_id_list_reset2(bthread_id_list_t* list,
                            int error_code,
                            const std::string& error_text) {
-    if (list->impl != NULL) {
+    if (list->impl != nullptr) {
         static_cast<bthread::IdList*>(list->impl)->apply(
             bthread::IdResetter(error_code, error_text));
     }
@@ -755,10 +785,10 @@ int bthread_id_list_reset2_pthreadsafe(bthread_id_list_t* list,
                                        int error_code,
                                        const std::string& error_text,
                                        pthread_mutex_t* mutex) {
-    if (mutex == NULL) {
+    if (mutex == nullptr) {
         return EINVAL;
     }
-    if (list->impl == NULL) {
+    if (list->impl == nullptr) {
         return 0;
     }
     bthread_id_list_t tmplist;
@@ -779,10 +809,10 @@ int bthread_id_list_reset2_bthreadsafe(bthread_id_list_t* list,
                                        int error_code,
                                        const std::string& error_text,
                                        bthread_mutex_t* mutex) {
-    if (mutex == NULL) {
+    if (mutex == nullptr) {
         return EINVAL;
     }
-    if (list->impl == NULL) {
+    if (list->impl == nullptr) {
         return 0;
     }
     bthread_id_list_t tmplist;

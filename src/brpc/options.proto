@@ -35,6 +35,8 @@ enum ConnectionType {
     CONNECTION_TYPE_SHORT = 4;  
 }
 
+// RPC dumps store these numbers. Append new protocols and set their probe
+// order in InputMessenger when they need to be tried early.
 enum ProtocolType {
     PROTOCOL_UNKNOWN = 0;
     PROTOCOL_BAIDU_STD = 1;
@@ -65,6 +67,10 @@ enum ProtocolType {
     PROTOCOL_ESP = 25;                 // Client side only
     PROTOCOL_H2 = 26;
     PROTOCOL_COUCHBASE = 27;
+    // Leave 28 unused (couchbase in 1.18.0).
+    PROTOCOL_MYSQL = 29;               // Client side only
+    PROTOCOL_FLATBUFFERS_RPC = 30;
+    PROTOCOL_RDMA_HANDSHAKE = 31;
 }
 
 enum CompressType {

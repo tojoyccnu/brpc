@@ -25,7 +25,10 @@
 #include "bthread/errno.h"        // Redefine errno
 #include "bthread/bthread.h"      // Server may need some bthread functions,
                                   // e.g. bthread_usleep
+#include <functional>
+#include <memory>
 #include <google/protobuf/service.h>                 // google::protobuf::Service
+#include "butil/config.h"
 #include "butil/macros.h"                            // DISALLOW_COPY_AND_ASSIGN
 #include "butil/containers/doubly_buffered_data.h"   // DoublyBufferedData
 #include "bvar/bvar.h"
@@ -49,6 +52,13 @@
 
 namespace brpc {
 
+// Forward-declared in every build: MethodProperty and Server keep the same
+// layout whatever BRPC_WITH_FLATBUFFERS is.
+namespace flatbuffers {
+class Service;
+class MethodDescriptor;
+}  // namespace flatbuffers
+
 class Acceptor;
 class MethodStatus;
 class NsheadService;
@@ -63,6 +73,14 @@ struct SocketSSLContext;
 struct ServerOptions {
     ServerOptions();  // Constructed with default options.
 
+    // NOTE: an early rejection of Server::Start() (e.g. an invalid
+    // enabled_protocols) happens before the options are adopted, so it keeps
+    // the existing ownership of every field: the caller still owns what it
+    // owned before the call, and the Server keeps whatever it took over from
+    // a previous Start(). Fields documented as owned by Server are freed by
+    // the Server destructor once the options are adopted, even if Start()
+    // fails later, e.g. when the port cannot be bound.
+
     // connections without data transmission for so many seconds will be closed
     // Default: -1 (disabled)
     int idle_timeout_sec;
@@ -74,12 +92,12 @@ struct ServerOptions {
 
     // Process requests in format of nshead_t + blob.
     // Owned by Server and deleted in server's destructor.
-    // Default: NULL
+    // Default: nullptr
     NsheadService* nshead_service;
 
     // Process requests in format of thrift_binary_head_t + blob.
     // Owned by Server and deleted in server's destructor.
-    // Default: NULL
+    // Default: nullptr
     ThriftService* thrift_service;
 
     // Adaptor for Mongo protocol, check src/brpc/mongo_service_adaptor.h for details
@@ -87,8 +105,8 @@ struct ServerOptions {
     // and must remain valid when server is running.
     const MongoServiceAdaptor* mongo_service_adaptor;
 
-    // Turn on authentication for all services if `auth' is not NULL.
-    // Default: NULL
+    // Turn on authentication for all services if `auth' is not nullptr.
+    // Default: nullptr
     const Authenticator* auth;
 
     // false: `auth' is not owned by server and must be valid when server is running.
@@ -96,8 +114,8 @@ struct ServerOptions {
     // Default: false
     bool server_owns_auth;
 
-    // Turn on request interception  if `interceptor' is not NULL.
-    // Default: NULL
+    // Turn on request interception  if `interceptor' is not nullptr.
+    // Default: nullptr
     const Interceptor* interceptor;
 
     // false: `interceptor' is not owned by server and must be valid when server is running.
@@ -132,6 +150,17 @@ struct ServerOptions {
     // Default: 0 (unlimited)
     int max_concurrency;
 
+    // Maximum number of simultaneous connections on the public listener,
+    // shared by all protocols and services, including builtin services.
+    // Idle connections and connections awaiting TLS handshakes count too.
+    // Excess connections are closed before protocol parsing or TLS, without
+    // a response. The internal listener has a separate, unlimited count.
+    // Other Server instances have independent limits, even if they share
+    // the same service object on different ports.
+    // Use Server::SetMaxConnections() to update the limit at runtime.
+    // Default: 0 (unlimited)
+    size_t max_connections;
+
     // Default value of method-level max concurrencies,
     // Overridable by Server.MaxConcurrencyOf().
     AdaptiveMaxConcurrency method_max_concurrency;
@@ -158,9 +187,9 @@ struct ServerOptions {
     //   session-local data or thread-local data is definitely not a good design.
 
     // The factory to create/destroy data attached to each RPC session.
-    // If this option is NULL, Controller::session_local_data() is always NULL.
+    // If this option is nullptr, Controller::session_local_data() is always nullptr.
     // NOT owned by Server and must be valid when Server is running.
-    // Default: NULL
+    // Default: nullptr
     const DataFactory* session_local_data_factory;
 
     // Prepare so many session-local data before server starts, so that calls
@@ -173,9 +202,9 @@ struct ServerOptions {
 
     // The factory to create/destroy data attached to each searching thread
     // in server.
-    // If this option is NULL, brpc::thread_local_data() is always NULL.
+    // If this option is nullptr, brpc::thread_local_data() is always nullptr.
     // NOT owned by Server and must be valid when Server is running.
-    // Default: NULL
+    // Default: nullptr
     const DataFactory* thread_local_data_factory;
 
     // Prepare so many thread-local data before server starts, so that calls
@@ -190,8 +219,10 @@ struct ServerOptions {
     // bthreads before server runs, mainly for initializing bthread locals.
     // You have to set both `bthread_init_fn' and `bthread_init_count' to
     // enable the feature.
-    bool (*bthread_init_fn)(void* args); // default: NULL (do nothing)
-    void* bthread_init_args;             // default: NULL
+    // NOTE: enabled_protocols is validated before these callbacks run, so
+    // protocols they register via RegisterProtocol() are too late.
+    bool (*bthread_init_fn)(void* args); // default: nullptr (do nothing)
+    void* bthread_init_args;             // default: nullptr
     size_t bthread_init_count;           // default: 0
 
     // Provide builtin services at this port rather than the port to Start().
@@ -202,6 +233,9 @@ struct ServerOptions {
     // hiding them from public. Setting this option also enables security
     // protection code which we may add constantly.
     // Update: this option affects Tabbed services as well.
+    // Update: this port carries builtin and Tabbed services only, requests
+    // for ordinary services are rejected with EPERM and must be sent to the
+    // port passed to Start().
     // Default: -1
     int internal_port;
 
@@ -217,14 +251,14 @@ struct ServerOptions {
     bool security_mode() const { return internal_port >= 0 || !has_builtin_services; }
 
     // SSL related options. Refer to `ServerSSLOptions' for details
-    bool has_ssl_options() const { return _ssl_options != NULL; }
+    bool has_ssl_options() const { return _ssl_options != nullptr; }
     const ServerSSLOptions& ssl_options() const { return *_ssl_options; }
     ServerSSLOptions* mutable_ssl_options();
 
     // Force ssl for all connections of the port to Start().
     bool force_ssl;
 
-    // the server socket mode uses tcp or rdma or other
+    // Transport used by accepted sockets.
     // Default: SOCKET_MODE_TCP
     SocketMode socket_mode;
 
@@ -255,11 +289,21 @@ struct ServerOptions {
     HealthReporter* health_reporter;
 
     // For processing RTMP connections. Read src/brpc/rtmp.h for details.
-    // Default: NULL (rtmp support disabled)
+    // Default: nullptr (rtmp support disabled)
     RtmpService* rtmp_service;
 
     // Only enable these protocols, separated by spaces.
-    // All names inside must be valid, check protocols name in global.cpp
+    // All names inside must be valid, check protocols name in global.cpp.
+    // Protocols must be registered (RegisterProtocol) before Start(); a
+    // protocol registered from bthread_init_fn is too late to be validated.
+    // When this field is non-empty, only the listed protocols are served.
+    // rdma_handshake is always served as it is a transport level handshake
+    // dispatching no request; naming it here is allowed and changes nothing.
+    // Builtin and restful services as well as http_master_service are served
+    // through http/h2, so if any of them is enabled, http or h2 must be listed
+    // as well, otherwise Server::Start() fails.
+    // The value is applied by the first Start() of a Server; restarting it
+    // with a different value fails, use a new Server instead.
     // Default: empty (all protocols)
     std::string enabled_protocols;
 
@@ -268,7 +312,7 @@ struct ServerOptions {
 
     // For processing Redis connections. Read src/brpc/redis.h for details.
     // Owned by Server and deleted in server's destructor.
-    // Default: NULL (disabled)
+    // Default: nullptr (disabled)
     RedisService* redis_service;
 
     // Optional info name for composing server bvar prefix. Read ServerPrefix() method for details;
@@ -302,7 +346,10 @@ private:
 // This struct is originally designed to contain basic statistics of the
 // server. But bvar contains more stats and is more convenient.
 struct ServerStatistics {
+    // Total connections on the public and internal listeners.
     size_t connection_count;
+    // Cumulative connections rejected by the public listener's limit.
+    size_t rejected_connection_count;
     int user_service_count;
     int builtin_service_count;
 };
@@ -383,7 +430,7 @@ public:
         bool is_builtin_service;
         ServiceOwnership ownership;
         // `service' and `restful_map' are mutual exclusive, they can't be
-        // both non-NULL. If `restful_map' is not NULL, the URL should be
+        // both non-nullptr. If `restful_map' is not nullptr, the URL should be
         // further matched by it.
         google::protobuf::Service* service;
         RestfulMap* restful_map;
@@ -411,7 +458,7 @@ public:
             OpaqueParams();
         };
         OpaqueParams params;
-        // NULL if service of the method was never added as restful.
+        // nullptr if service of the method was never added as restful.
         // "@path1 @path2 ..." if the method was mapped from paths.
         std::string* http_url;
         google::protobuf::Service* service;
@@ -424,6 +471,10 @@ public:
         // while other methods(ignore_eovercrowded=false) keep returning eovercrowded.
         // currently only valid for baidu_master_service, baidu_rpc, http_rpc, hulu_pbrpc and sofa_pbrpc protocols 
         bool ignore_eovercrowded;
+        // Set only for FlatBuffers methods, whose `service' and `method'
+        // above stay null. Always null when BRPC_WITH_FLATBUFFERS is OFF.
+        flatbuffers::Service* fb_service;
+        const flatbuffers::MethodDescriptor* fb_method;
 
         MethodProperty();
     };
@@ -435,7 +486,7 @@ public:
 
         ThreadLocalOptions()
             : tls_key(INVALID_BTHREAD_KEY)
-            , thread_local_data_factory(NULL) {}
+            , thread_local_data_factory(nullptr) {}
     };
 
 public:
@@ -445,7 +496,7 @@ public:
     // A set of functions to start this server.
     // Returns 0 on success, -1 otherwise and errno is set appropriately.
     // Notes:
-    // * Default options are taken if `opt' is NULL.
+    // * Default options are taken if `opt' is nullptr.
     // * A server can be started more than once if the server is completely
     //   stopped by Stop() and Join().
     // * port can be 0, which makes kernel to choose a port dynamically.
@@ -500,6 +551,24 @@ public:
     // Returns 0 on success, -1 otherwise.
     int RemoveService(google::protobuf::Service* service);
 
+#if BRPC_WITH_FLATBUFFERS
+    // FlatBuffers services are separate from the protobuf service maps, so
+    // ListServices() and /list show protobuf services only; use
+    // ListFlatBuffersServices() for these. Per-method options such as
+    // MaxConcurrencyOf() and IgnoreEovercrowdedOf() accept their full names.
+    // The service and its descriptor must remain valid until removal.
+    // Add/Remove require a stopped server (READY). Ownership transfers only
+    // after a successful Add; Remove deletes a server-owned service.
+    // Like AddService/RemoveService, these methods are not thread-safe.
+    // Full method names must not conflict with registered protobuf methods.
+    // Returns 0 on success, -1 otherwise.
+    int AddFlatBuffersService(flatbuffers::Service* service,
+                              ServiceOwnership ownership);
+    int RemoveFlatBuffersService(flatbuffers::Service* service);
+    size_t GetFlatBuffersServiceCount() const;
+    void ListFlatBuffersServices(std::vector<flatbuffers::Service*>* services) const;
+#endif
+
     // Remove all services from this server.
     // NOTE: clearing services when server is running is forbidden.
     void ClearServices();
@@ -520,24 +589,32 @@ public:
     int ResetCertificates(const std::vector<CertInfo>& certs);
 
     // Find a service by its ServiceDescriptor::full_name().
-    // Returns the registered service pointer, NULL on not found.
+    // Returns the registered service pointer, nullptr on not found.
     // Notice that for performance concerns, this function does not lock service
     // list internally thus races with AddService()/RemoveService().
     google::protobuf::Service*
     FindServiceByFullName(const butil::StringPiece& full_name) const;
 
     // Find a service by its ServiceDescriptor::name().
-    // Returns the registered service pointer, NULL on not found.
+    // Returns the registered service pointer, nullptr on not found.
     // Notice that for performance concerns, this function does not lock service
     // list internally thus races with AddService()/RemoveService().
     google::protobuf::Service*
     FindServiceByName(const butil::StringPiece& name) const;
 
-    // Put all services registered by user into `services'
+    // Put all protobuf services registered by user into `services'.
+    // ServerStatistics::user_service_count also counts FlatBuffers services.
     void ListServices(std::vector<google::protobuf::Service*>* services);
 
     // Get statistics of this server
     void GetStat(ServerStatistics* stat) const;
+
+    // Atomically update the connection limit of the running public listener.
+    // Existing connections are not closed when the limit is lowered.
+    // Set to 0 to disable the limit. Does not change options().max_connections,
+    // which records the startup setting.
+    // Returns 0 on success, -1 if this Server is not running.
+    int SetMaxConnections(size_t max_connections);
 
     // Get the options passed to Start().
     const ServerOptions& options() const { return _options; }
@@ -550,7 +627,7 @@ public:
 
     // Return the first service added to this server. If a service was once
     // returned by first_service() and then removed, first_service() will
-    // always be NULL.
+    // always be nullptr.
     // This is useful for some production lines whose protocol does not
     // contain a service name, in which case this service works as the
     // default service.
@@ -584,6 +661,7 @@ public:
     //    server.MaxConcurrencyOf("example.EchoService.Echo") = 10;
     // or server.MaxConcurrencyOf("example.EchoService", "Echo") = 10;
     // or server.MaxConcurrencyOf(&service, "Echo") = 10;
+    // The string-based forms also support registered FlatBuffers methods.
     // Note: These interfaces can ONLY be called before the server is started.
     // And you should NOT set the max_concurrency when you are going to choose
     // an auto concurrency limiter, eg `options.max_concurrency = "auto"`.If you
@@ -624,6 +702,15 @@ friend class BadMethodService;
 friend class ServerPrivateAccessor;
 friend class PrometheusMetricsService;
 friend class Controller;
+friend struct RevertServerStatus;
+
+    // Destroy the keytable pool and tls key allocated in StartInternal()
+    // when the start failed before RUNNING: Stop()/Join() are no-ops then,
+    // and a retry would overwrite _keytable_pool and leak the previous one.
+    void DestroyPreStartAllocations();
+
+    // Destroy pooled keytables before deleting the server's TLS key.
+    void DestroyThreadLocalResources();
 
     int AddServiceInternal(google::protobuf::Service* service,
                            bool is_builtin_service,
@@ -640,7 +727,13 @@ friend class Controller;
     // ensured to be called only once
     int InitializeOnce();
 
-    int InitALPNOptions(const ServerSSLOptions* options);
+    int InitALPNOptions(const ServerSSLOptions* options,
+                        const std::string& enabled_protocols);
+
+    // Fails if ServerOptions.enabled_protocols has unknown names, or excludes
+    // both http and h2 while features served through http/h2 (builtin
+    // services, restful services and http_master_service) are enabled.
+    int ValidateEnabledProtocols(const ServerOptions& options) const;
 
     // Create acceptor with handlers of protocols.
     Acceptor* BuildAcceptor();
@@ -674,6 +767,20 @@ friend class Controller;
     const MethodProperty*
     FindMethodPropertyByNameAndIndex(const butil::StringPiece& service_name,
                                      int method_index) const;
+
+#if BRPC_WITH_FLATBUFFERS
+    const MethodProperty* FindFlatBuffersMethodPropertyByIndex(
+        uint32_t service_index, int32_t method_index) const;
+    MethodProperty* FindFlatBuffersMethodPropertyByFullName(
+        const butil::StringPiece& full_method_name) const;
+#endif
+
+    // Visits every protobuf and FlatBuffers method property, including
+    // builtin ones, so that per-method settings apply to both kinds.
+    void ForEachMethodProperty(const std::function<void(MethodProperty*)>& fn);
+    // Protobuf methods first, then FlatBuffers methods.
+    MethodProperty* FindAnyMethodPropertyByFullName(
+        const butil::StringPiece& full_method_name) const;
 
     const ServiceProperty*
     FindServicePropertyByFullName(const butil::StringPiece& fullname) const;
@@ -715,12 +822,12 @@ friend class Controller;
 
     template <typename T>
     int SetServiceMaxConcurrency(T* service) {
-        if (NULL != service && NULL != service->_status) {
+        if (nullptr != service && nullptr != service->_status) {
             const AdaptiveMaxConcurrency* amc = &service->_max_concurrency;
             if (amc->type() == AdaptiveMaxConcurrency::UNLIMITED()) {
                 amc = &_options.method_max_concurrency;
             }
-            ConcurrencyLimiter* cl = NULL;
+            ConcurrencyLimiter* cl = nullptr;
             if (!CreateConcurrencyLimiter(*amc, &cl)) {
                 LOG(ERROR) << "Fail to create ConcurrencyLimiter for method";
                 return -1;
@@ -744,6 +851,20 @@ friend class Controller;
     bool _failed_to_set_ignore_eovercrowded;
     Acceptor* _am;
     Acceptor* _internal_am;
+    // ServerOptions.enabled_protocols used to build `_am'. Acceptors cache
+    // their protocol handlers, so a different value cannot be applied by
+    // restarting this Server.
+    std::string _built_enabled_protocols;
+
+    // True while StartInternal() is running, so that services added during it
+    // (e.g. from bthread_init_fn) are still checked against the protocols to
+    // serve.
+    bool _in_start;
+
+    // Declared whatever BRPC_WITH_FLATBUFFERS is, so the layout does not
+    // depend on it. Always null when the option is OFF.
+    struct FlatBuffersServiceMap;
+    std::unique_ptr<FlatBuffersServiceMap> _flatbuffers_services;
 
     // Use method->full_name() as key
     MethodMap _method_map;
@@ -755,7 +876,7 @@ friend class Controller;
     // uses service->name() to designate an RPC service
     ServiceMap _service_map;
 
-    // The only non-builtin service in _service_map, otherwise NULL.
+    // The only non-builtin service in _service_map, otherwise nullptr.
     google::protobuf::Service* _first_service;
 
     // Store TabInfo of services inheriting Tabbed.
@@ -799,8 +920,8 @@ friend class Controller;
 
 // Get the data attached to current searching thread. The data is created by
 // ServerOptions.thread_local_data_factory and reused between different threads.
-// If ServerOptions.thread_local_data_factory is NULL, return NULL.
-// If this function is not called inside a server thread, return NULL.
+// If ServerOptions.thread_local_data_factory is nullptr, return nullptr.
+// If this function is not called inside a server thread, return nullptr.
 void* thread_local_data();
 
 // Test if a dummy server was already started.
